@@ -1,0 +1,227 @@
+//! Audio master clock and PTS-based A/V synchronizer (target drift `<= 40 ms`).
+
+/// Reference clock source driving A/V presentation timing.
+pub enum ClockSource {
+	AudioMaster
+	ExternalClock
+	VideoMaster
+}
+
+/// Playback clock with clamped speed `[0.25, 4.0]`, pause/resume, and seek reset.
+pub struct MasterClock {
+	pub source: ClockSource
+	pub speed: F64
+	pub paused: Bool
+	baseMediaUs: I64
+	baseWallUs: I64
+	lastAudioPtsUs: I64
+	hasAudio: Bool
+}
+
+fun ClampSpeed(speed: F64) -> F64 {
+	if speed < 0.25 {
+		0.25
+	} else if speed > 4.0 {
+		4.0
+	} else {
+		speed
+	}
+}
+
+def MasterClock {
+	pub fun New(source: ClockSource) -> MasterClock {
+		MasterClock{
+			source: source
+			speed: 1.0
+			paused: false
+			baseMediaUs: 0
+			baseWallUs: 0
+			lastAudioPtsUs: 0
+			hasAudio: false
+		}
+	}
+
+	pub fun CurrentPtsUs(self, wallUs: I64) -> I64 {
+		match self.source {
+			.AudioMaster => {
+				if self.hasAudio {
+					if self.paused {
+						return self.lastAudioPtsUs
+					}
+					let delta = if wallUs > self.baseWallUs {
+						wallUs - self.baseWallUs
+					} else {
+						0
+					}
+					return self.lastAudioPtsUs + (delta as F64 * self.speed) as I64
+				}
+			}
+			_ => {}
+		}
+		if self.paused {
+			return self.baseMediaUs
+		}
+		let delta = if wallUs > self.baseWallUs {
+			wallUs - self.baseWallUs
+		} else {
+			0
+		}
+		self.baseMediaUs + (delta as F64 * self.speed) as I64
+	}
+
+	pub fun UpdateAudio(var self, audioPtsUs: I64, wallUs: I64) {
+		self.lastAudioPtsUs = audioPtsUs
+		self.baseMediaUs = audioPtsUs
+		self.baseWallUs = wallUs
+		self.hasAudio = true
+	}
+
+	pub fun SetSpeed(var self, newSpeed: F64, wallUs: I64) {
+		let cur = self.CurrentPtsUs(wallUs)
+		self.baseMediaUs = cur
+		if self.hasAudio {
+			self.lastAudioPtsUs = cur
+		}
+		self.baseWallUs = wallUs
+		self.speed = ClampSpeed(newSpeed)
+	}
+
+	pub fun Pause(var self, wallUs: I64) {
+		if self.paused {
+			return
+		}
+		let cur = self.CurrentPtsUs(wallUs)
+		self.baseMediaUs = cur
+		if self.hasAudio {
+			self.lastAudioPtsUs = cur
+		}
+		self.baseWallUs = wallUs
+		self.paused = true
+	}
+
+	pub fun Resume(var self, wallUs: I64) {
+		if !self.paused {
+			return
+		}
+		self.baseWallUs = wallUs
+		self.paused = false
+	}
+
+	pub fun SeekTo(var self, targetPtsUs: I64, wallUs: I64) {
+		let p = if targetPtsUs < 0 { 0 } else { targetPtsUs }
+		self.baseMediaUs = p
+		self.lastAudioPtsUs = p
+		self.baseWallUs = wallUs
+	}
+}
+
+/// Decision emitted by `AvSynchronizer` for the head video frame.
+pub enum SyncAction {
+	PresentNow
+	WaitUs(I64)
+	DropLateFrame
+	DuplicateFrame
+}
+
+def SyncAction: Eq {
+	pub fun Eq(self, other: SyncAction) -> Bool {
+		match self {
+			.PresentNow => match other {
+				.PresentNow => true
+				_ => false
+			}
+			.WaitUs(a) => match other {
+				.WaitUs(b) => a == b
+				_ => false
+			}
+			.DropLateFrame => match other {
+				.DropLateFrame => true
+				_ => false
+			}
+			.DuplicateFrame => match other {
+				.DuplicateFrame => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// PTS-based A/V synchronizer maintaining drift within `<= maxDriftUs` (default 40 ms).
+pub struct AvSynchronizer {
+	pub clock: MasterClock
+	pub syncThresholdUs: I64
+	pub maxDriftUs: I64
+	pub dropThresholdUs: I64
+	pub presentedFrames: I64
+	pub droppedFrames: I64
+	pub duplicatedFrames: I64
+	pub maxAbsDriftUs: I64
+	pub lastDriftUs: I64
+}
+
+def AvSynchronizer {
+	pub fun New(source: ClockSource) -> AvSynchronizer {
+		AvSynchronizer{
+			clock: MasterClock.New(source)
+			syncThresholdUs: 15000 // 15 ms
+			maxDriftUs: 40000 // 40 ms
+			dropThresholdUs: 100000 // 100 ms
+			presentedFrames: 0
+			droppedFrames: 0
+			duplicatedFrames: 0
+			maxAbsDriftUs: 0
+			lastDriftUs: 0
+		}
+	}
+
+	pub fun ResetStats(var self) {
+		self.presentedFrames = 0
+		self.droppedFrames = 0
+		self.duplicatedFrames = 0
+		self.maxAbsDriftUs = 0
+		self.lastDriftUs = 0
+	}
+
+	/// Evaluates a video frame with presentation timestamp `framePtsUs` against `wallUs`.
+	/// Positive `drift = framePtsUs - clockPtsUs` means video is early; negative means late.
+	pub fun EvaluateVideoFrame(var self, framePtsUs: I64, wallUs: I64) -> SyncAction {
+		let refPts = self.clock.CurrentPtsUs(wallUs)
+		let drift = framePtsUs - refPts
+		let absDrift = if drift < 0 { -drift } else { drift }
+
+		if self.clock.paused {
+			return .DuplicateFrame
+		}
+
+		// Severely late frame -> drop immediately to catch up.
+		if drift < -self.dropThresholdUs {
+			self.droppedFrames += 1
+			self.lastDriftUs = drift
+			return .DropLateFrame
+		}
+
+		// Slightly late beyond sync window -> present immediately to converge.
+		if drift < -self.syncThresholdUs {
+			self.presentedFrames += 1
+			self.lastDriftUs = drift
+			if absDrift > self.maxAbsDriftUs {
+				self.maxAbsDriftUs = absDrift
+			}
+			return .PresentNow
+		}
+
+		// Too early -> wait (scaled back to wall clock time).
+		if drift > self.syncThresholdUs {
+			let wallWait = (drift as F64 / self.clock.speed) as I64
+			return .WaitUs(if wallWait < 1 { 1 } else { wallWait })
+		}
+
+		// Inside ideal sync window -> present now.
+		self.presentedFrames += 1
+		self.lastDriftUs = drift
+		if absDrift > self.maxAbsDriftUs {
+			self.maxAbsDriftUs = absDrift
+		}
+		.PresentNow
+	}
+}

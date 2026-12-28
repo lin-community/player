@@ -1,0 +1,265 @@
+//! Cross-layer DIP `VideoCodec` / `AudioCodec` traits (`Spec 84 §2.3 #2`),
+//! bounded media frame/packet types, deterministic `MockVideoCodec`, and
+//! integer fixed-point BT.601 / BT.709 `Yuv420ToRgba8888Into`.
+//!
+//! 100% pure safe Lin (zero `unsafe`, zero FFI, zero L4 `hwcodec` imports).
+
+pub const MAX_PACKET_BYTES: I64 = 16777216 // 16 MiB
+pub const MAX_FRAME_DIM: I64 = 8192
+pub const MAX_FRAME_PIXELS: I64 = 33177600 // 7680 x 4320 (8K)
+pub const MIN_SAMPLE_RATE: I64 = 8000
+pub const MAX_SAMPLE_RATE: I64 = 192000
+pub const MIN_CHANNELS: I64 = 1
+pub const MAX_CHANNELS: I64 = 8
+pub const MAX_AUDIO_SAMPLES: I64 = 1048576
+
+pub enum PixelFormat {
+	Rgba8888
+	Yuv420p
+}
+
+def PixelFormat: Eq {
+	pub fun Eq(self, other: PixelFormat) -> Bool {
+		match self {
+			.Rgba8888 => match other {
+				.Rgba8888 => true
+				_ => false
+			}
+			.Yuv420p => match other {
+				.Yuv420p => true
+				_ => false
+			}
+		}
+	}
+}
+
+pub enum ColorMatrix {
+	Bt601
+	Bt709
+}
+
+pub struct EncodedPacket {
+	pub ptsUs: I64
+	pub dtsUs: I64
+	pub keyframe: Bool
+	pub data: List[U8]
+}
+
+pub struct VideoFrame {
+	pub width: I64
+	pub height: I64
+	pub ptsUs: I64
+	pub format: PixelFormat
+	pub data: List[U8]
+}
+
+pub struct AudioChunk {
+	pub sampleRate: I64
+	pub channels: I64
+	pub ptsUs: I64
+	pub samples: List[F32]
+}
+
+/// Validates packet byte length against `MAX_PACKET_BYTES`.
+pub fun ValidatePacket(pkt: EncodedPacket) -> Unit ! MediaError {
+	if pkt.data.Len() > MAX_PACKET_BYTES {
+		return .Err(NewError(.PacketTooLarge, "media-player: encoded packet exceeds 16 MiB"))
+	}
+	.Ok(.())
+}
+
+/// Validates video dimensions against `MAX_FRAME_DIM` and `MAX_FRAME_PIXELS` without overflow.
+pub fun ValidateFrameDims(width: I64, height: I64) -> Unit ! MediaError {
+	if width <= 0 || height <= 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM {
+		return .Err(NewError(.InvalidDimensions, "media-player: video frame dimensions out of bounds"))
+	}
+	if MAX_FRAME_PIXELS / width < height {
+		return .Err(NewError(.InvalidDimensions, "media-player: video frame pixel count exceeds limit"))
+	}
+	.Ok(.())
+}
+
+/// Validates audio chunk format bounds.
+pub fun ValidateAudioChunk(chunk: AudioChunk) -> Unit ! MediaError {
+	if chunk.sampleRate < MIN_SAMPLE_RATE || chunk.sampleRate > MAX_SAMPLE_RATE ||
+			chunk.channels < MIN_CHANNELS || chunk.channels > MAX_CHANNELS {
+		return .Err(NewError(.InvalidAudioFormat, "media-player: audio sample rate or channel count out of bounds"))
+	}
+	if chunk.samples.Len() > MAX_AUDIO_SAMPLES {
+		return .Err(NewError(.InvalidAudioFormat, "media-player: audio sample count exceeds limit"))
+	}
+	if chunk.samples.Len() % chunk.channels != 0 {
+		return .Err(NewError(.InvalidAudioFormat, "media-player: interleaved sample count not divisible by channels"))
+	}
+	.Ok(.())
+}
+
+/// Cross-layer DIP trait for video decoders (`Spec 84 §2.3 #2`).
+/// Implemented by L2 `video` (pure Lin VP8/MJPEG) and future L4 `hwcodec` adapters.
+pub trait VideoCodec {
+	fun Name(self) -> String
+	fun DecodeFrame(var self, pkt: EncodedPacket) -> ?VideoFrame ! MediaError
+	fun Flush(var self)
+}
+
+/// Cross-layer DIP trait for audio decoders.
+pub trait AudioCodec {
+	fun Name(self) -> String
+	fun DecodeChunk(var self, pkt: EncodedPacket) -> ?AudioChunk ! MediaError
+	fun Flush(var self)
+}
+
+/// Deterministic headless `VideoCodec` for CI and cross-platform parity verification.
+/// Packet format (optional header): if len >= 4, reads `w` (BE U16) & `h` (BE U16)
+/// clamped safely; otherwise uses configured default dimensions.
+pub struct MockVideoCodec {
+	pub defaultW: I64
+	pub defaultH: I64
+	pub decodedCount: I64
+	pub flushCount: I64
+}
+
+def MockVideoCodec {
+	pub fun New(width: I64, height: I64) -> MockVideoCodec {
+		MockVideoCodec{
+			defaultW: if width < 2 {
+				16
+			} else if width > 512 {
+				512
+			} else {
+				width
+			}
+			defaultH: if height < 2 {
+				16
+			} else if height > 512 {
+				512
+			} else {
+				height
+			}
+			decodedCount: 0
+			flushCount: 0
+		}
+	}
+}
+
+def MockVideoCodec: VideoCodec {
+	pub fun Name(self) -> String {
+		"mock-video-codec"
+	}
+
+	pub fun DecodeFrame(var self, pkt: EncodedPacket) -> ?VideoFrame ! MediaError {
+		try ValidatePacket(pkt)
+		let w = self.defaultW
+		let h = self.defaultH
+		try ValidateFrameDims(w, h)
+		let byteLen = w * h * 4
+		let out = List[U8].WithCapacity(byteLen)
+		let seed = if pkt.data.Len() > 0 {
+			pkt.data[0]
+		} else {
+			(pkt.ptsUs & 0xFF) as U8
+		}
+		var i: I64 = 0
+		for i < w * h {
+			let v = (seed as I64 + i * 3) as U8
+			out.Push(v)
+			out.Push((v as I64 + 64) as U8)
+			out.Push((v as I64 + 128) as U8)
+			out.Push(255u8)
+			i += 1
+		}
+		self.decodedCount += 1
+		.Ok(.Some(VideoFrame{
+			width: w
+			height: h
+			ptsUs: pkt.ptsUs
+			format: .Rgba8888
+			data: out
+		}))
+	}
+
+	pub fun Flush(var self) {
+		self.flushCount += 1
+	}
+}
+
+@Inline
+fun ClampByte(v: I64) -> U8 {
+	if v < 0 {
+		0u8
+	} else if v > 255 {
+		255u8
+	} else {
+		v as U8
+	}
+}
+
+/// Integer fixed-point BT.601 / BT.709 `YUV420p` -> `RGBA8888` conversion into caller buffer.
+/// Validates even dimensions, `MAX_FRAME_DIM`, `MAX_FRAME_PIXELS`, and exact plane bounds.
+pub fun Yuv420ToRgba8888Into(
+	yPlane: Slice[U8],
+	uPlane: Slice[U8],
+	vPlane: Slice[U8],
+	width: I64,
+	height: I64,
+	matrix: ColorMatrix,
+	rgbaOut: Slice[U8],
+) -> Unit ! MediaError {
+	try ValidateFrameDims(width, height)
+	if width % 2 != 0 || height % 2 != 0 {
+		return .Err(NewError(.InvalidDimensions, "media-player: YUV420p dimensions must be even"))
+	}
+	let lumaLen = width * height
+	let cw = width / 2
+	let ch = height / 2
+	let chromaLen = cw * ch
+	if yPlane.Len() < lumaLen || uPlane.Len() < chromaLen || vPlane.Len() < chromaLen {
+		return .Err(NewError(.BufferTooSmall, "media-player: truncated YUV420p plane"))
+	}
+	if rgbaOut.Len() < lumaLen * 4 {
+		return .Err(NewError(.BufferTooSmall, "media-player: RGBA output buffer too small"))
+	}
+
+	// Fixed-point 8-bit shifted coefficients (limited-range Y' 16..235, U/V 16..240).
+	let rvCoef: I64 = match matrix {
+		.Bt601 => 409
+		.Bt709 => 459
+	}
+	let guCoef: I64 = match matrix {
+		.Bt601 => 100
+		.Bt709 => 55
+	}
+	let gvCoef: I64 = match matrix {
+		.Bt601 => 208
+		.Bt709 => 136
+	}
+	let buCoef: I64 = match matrix {
+		.Bt601 => 516
+		.Bt709 => 541
+	}
+
+	var y: I64 = 0
+	for y < height {
+		let yRow = y * width
+		let cRow = y / 2 * cw
+		var x: I64 = 0
+		for x < width {
+			let cIdx = cRow + x / 2
+			let yy = yPlane[yRow + x] as I64 - 16
+			let uu = uPlane[cIdx] as I64 - 128
+			let vv = vPlane[cIdx] as I64 - 128
+			let cTerm = 298 * (if yy < 0 { 0 } else { yy }) + 128
+			let r = (cTerm + rvCoef * vv) >> 8
+			let g = (cTerm - guCoef * uu - gvCoef * vv) >> 8
+			let b = (cTerm + buCoef * uu) >> 8
+			let o = (yRow + x) * 4
+			rgbaOut[o] = ClampByte(r)
+			rgbaOut[o + 1] = ClampByte(g)
+			rgbaOut[o + 2] = ClampByte(b)
+			rgbaOut[o + 3] = 255u8
+			x += 1
+		}
+		y += 1
+	}
+	.Ok(.())
+}

@@ -1,0 +1,382 @@
+//! Zero-allocation audio DSP pipeline (gain/balance/soft-clip, 3-band Biquad EQ,
+//! linear resampler, RMS/Peak VU meter) and LRC lyric parser with binary-search lookup.
+
+import core.math
+
+pub const MAX_LRC_BYTES: I64 = 1048576 // 1 MiB
+pub const MAX_LRC_LINES: I64 = 8192
+
+@Inline
+fun ClampF32(v: F32, lo: F32, hi: F32) -> F32 {
+	if v < lo {
+		lo
+	} else if v > hi {
+		hi
+	} else {
+		v
+	}
+}
+
+@Inline
+fun SoftClip(x: F32) -> F32 {
+	// Fast smooth soft clipper: identity-like inside [-0.8, 0.8], asymptotes inside [-1.0, 1.0].
+	if x > 1.0 as F32 {
+		return 1.0 as F32
+	}
+	if x < -1.0 as F32 {
+		return -1.0 as F32
+	}
+	x * (1.5 as F32 - 0.5 as F32 * x * x)
+}
+
+/// Applies gain, stereo balance (`-1.0` left .. `+1.0` right), mute, and soft clipping in-place.
+/// Zero heap allocations.
+pub fun ApplyGainBalanceInPlace(samples: Slice[F32], channels: I64, gain: F32, balance: F32, muted: Bool) {
+	let n = samples.Len()
+	if n == 0 || channels <= 0 {
+		return
+	}
+	if muted || gain <= 0.0 as F32 {
+		var i: I64 = 0
+		for i < n {
+			samples[i] = 0.0 as F32
+			i += 1
+		}
+		return
+	}
+	let g = if gain > 4.0 as F32 { 4.0 as F32 } else { gain }
+	let bal = ClampF32(balance, -1.0 as F32, 1.0 as F32)
+	let gL = g * (if bal > 0.0 as F32 {
+		1.0 as F32 - bal
+	} else {
+		1.0 as F32
+	})
+	let gR = g * (if bal < 0.0 as F32 {
+		1.0 as F32 + bal
+	} else {
+		1.0 as F32
+	})
+
+	if channels == 2 {
+		var i: I64 = 0
+		for n - i >= 2 {
+			samples[i] = SoftClip(samples[i] * gL)
+			samples[i + 1] = SoftClip(samples[i + 1] * gR)
+			i += 2
+		}
+		return
+	}
+	var i: I64 = 0
+	for i < n {
+		samples[i] = SoftClip(samples[i] * g)
+		i += 1
+	}
+}
+
+/// Direct Form II transposed biquad filter state (per channel).
+pub struct BiquadFilter {
+	pub b0: F64
+	pub b1: F64
+	pub b2: F64
+	pub a1: F64
+	pub a2: F64
+	z1: F64
+	z2: F64
+}
+
+def BiquadFilter {
+	pub fun Identity() -> BiquadFilter {
+		BiquadFilter{
+			b0: 1.0
+			b1: 0.0
+			b2: 0.0
+			a1: 0.0
+			a2: 0.0
+			z1: 0.0
+			z2: 0.0
+		}
+	}
+
+	/// RBJ Audio EQ Cookbook peaking EQ coefficients.
+	pub fun Peaking(sampleRate: F64, freqHz: F64, q: F64, gainDb: F64) -> BiquadFilter {
+		if sampleRate <= 0.0 || freqHz <= 0.0 || q <= 0.0 {
+			return BiquadFilter.Identity()
+		}
+		let a = math.Pow(10.0, gainDb / 40.0)
+		let w0 = 2.0 * 3.141592653589793 * freqHz / sampleRate
+		let cosW = math.Cos(w0)
+		let sinW = math.Sin(w0)
+		let alpha = sinW / (2.0 * q)
+		let a0 = 1.0 + alpha / a
+		if a0 == 0.0 {
+			return BiquadFilter.Identity()
+		}
+		BiquadFilter{
+			b0: (1.0 + alpha * a) / a0
+			b1: -2.0 * cosW / a0
+			b2: (1.0 - alpha * a) / a0
+			a1: -2.0 * cosW / a0
+			a2: (1.0 - alpha / a) / a0
+			z1: 0.0
+			z2: 0.0
+		}
+	}
+
+	pub fun ProcessSample(var self, x: F64) -> F64 {
+		let y = self.b0 * x + self.z1
+		self.z1 = self.b1 * x - self.a1 * y + self.z2
+		self.z2 = self.b2 * x - self.a2 * y
+		y
+	}
+}
+
+/// 3-band stereo/mono EQ (Bass 120 Hz / Mid 1 kHz / Treble 6 kHz).
+pub struct ThreeBandEq {
+	pub bass: BiquadFilter
+	pub mid: BiquadFilter
+	pub treble: BiquadFilter
+}
+
+def ThreeBandEq {
+	pub fun New(sampleRate: I64, bassDb: F64, midDb: F64, trebleDb: F64) -> ThreeBandEq {
+		let sr = sampleRate as F64
+		ThreeBandEq{
+			bass: BiquadFilter.Peaking(sr, 120.0, 0.707, bassDb)
+			mid: BiquadFilter.Peaking(sr, 1000.0, 1.0, midDb)
+			treble: BiquadFilter.Peaking(sr, 6000.0, 0.707, trebleDb)
+		}
+	}
+
+	pub fun ProcessInPlace(var self, samples: Slice[F32]) {
+		let n = samples.Len()
+		var i: I64 = 0
+		for i < n {
+			var x = samples[i] as F64
+			x = self.bass.ProcessSample(x)
+			x = self.mid.ProcessSample(x)
+			x = self.treble.ProcessSample(x)
+			samples[i] = SoftClip(x as F32)
+			i += 1
+		}
+	}
+}
+
+/// Linear interleaved audio resampler into caller buffer; returns samples written.
+pub fun ResampleLinearInto(
+	src: Slice[F32],
+	srcRate: I64,
+	dstRate: I64,
+	channels: I64,
+	dstOut: Slice[F32],
+) -> I64 ! MediaError {
+	if srcRate < MIN_SAMPLE_RATE || srcRate > MAX_SAMPLE_RATE || dstRate < MIN_SAMPLE_RATE ||
+			dstRate > MAX_SAMPLE_RATE || channels < MIN_CHANNELS || channels > MAX_CHANNELS {
+		return .Err(NewError(.InvalidAudioFormat, "media-player: invalid resampler parameters"))
+	}
+	if src.Len() == 0 || src.Len() % channels != 0 {
+		return .Ok(0)
+	}
+	let srcFrames = src.Len() / channels
+	let estFrames = srcFrames * dstRate / srcRate
+	let dstFrames = if estFrames > MAX_AUDIO_SAMPLES / channels {
+		MAX_AUDIO_SAMPLES / channels
+	} else {
+		estFrames
+	}
+	if dstOut.Len() < dstFrames * channels {
+		return .Err(NewError(.BufferTooSmall, "media-player: resample output buffer too small"))
+	}
+	let ratio = srcRate as F64 / dstRate as F64
+	var df: I64 = 0
+	for df < dstFrames {
+		let pos = df as F64 * ratio
+		let idx0 = pos as I64
+		let frac = (pos - idx0 as F64) as F32
+		let i0 = if idx0 >= srcFrames {
+			srcFrames - 1
+		} else {
+			idx0
+		}
+		let i1 = if i0 + 1 >= srcFrames { i0 } else { i0 + 1 }
+		var ch: I64 = 0
+		for ch < channels {
+			let s0 = src[i0 * channels + ch]
+			let s1 = src[i1 * channels + ch]
+			dstOut[df * channels + ch] = s0 + (s1 - s0) * frac
+			ch += 1
+		}
+		df += 1
+	}
+	.Ok(dstFrames * channels)
+}
+
+/// RMS and Peak VU meter reading (`[0.0, 1.0+]`).
+pub struct VuLevel {
+	pub rms: F32
+	pub peak: F32
+}
+
+pub fun ComputeVuLevel(samples: Slice[F32]) -> VuLevel {
+	let n = samples.Len()
+	if n == 0 {
+		return VuLevel{ rms: 0.0 as F32; peak: 0.0 as F32 }
+	}
+	var sumSq: F64 = 0.0
+	var peak: F32 = 0.0 as F32
+	var i: I64 = 0
+	for i < n {
+		let v = samples[i]
+		let av = if v < 0.0 as F32 { -v } else { v }
+		if av > peak {
+			peak = av
+		}
+		sumSq += v as F64 * v as F64
+		i += 1
+	}
+	VuLevel{ rms: math.Sqrt(sumSq / n as F64) as F32; peak: peak }
+}
+
+// --- LRC Lyric Parser & Binary Search ---
+
+pub struct LrcLine {
+	pub ptsUs: I64
+	pub text: String
+}
+
+fun ParseTwoDigits(bytes: Slice[U8], pos: I64) -> I64 {
+	if bytes.Len() - pos < 2 {
+		return -1
+	}
+	let d0 = bytes[pos] as I64 - '0' as I64
+	let d1 = bytes[pos + 1] as I64 - '0' as I64
+	if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 {
+		return -1
+	}
+	d0 * 10 + d1
+}
+
+/// Parses an LRC timestamp body (`mm:ss`, `mm:ss.xx`, or `mm:ss.xxx`) to microseconds.
+/// Returns `-1` for metadata tags (`ar:...`, `ti:...`) or malformed timestamps.
+fun ParseLrcTimestampUs(bytes: Slice[U8], start: I64, end: I64) -> I64 {
+	let len = end - start
+	if len < 5 {
+		return -1
+	}
+	let mm = ParseTwoDigits(bytes, start)
+	if mm < 0 || bytes[start + 2] != ':' as U8 {
+		return -1
+	}
+	let ss = ParseTwoDigits(bytes, start + 3)
+	if ss < 0 || ss >= 60 {
+		return -1
+	}
+	var fracUs: I64 = 0
+	if len == 5 {
+		fracUs = 0
+	} else if bytes[start + 5] == '.' as U8 || bytes[start + 5] == ':' as U8 {
+		if len == 8 {
+			let cs = ParseTwoDigits(bytes, start + 6)
+			if cs < 0 {
+				return -1
+			}
+			fracUs = cs * 10000
+		} else if len == 9 {
+			let d0 = bytes[start + 6] as I64 - '0' as I64
+			let d1 = bytes[start + 7] as I64 - '0' as I64
+			let d2 = bytes[start + 8] as I64 - '0' as I64
+			if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 {
+				return -1
+			}
+			fracUs = (d0 * 100 + d1 * 10 + d2) * 1000
+		} else {
+			return -1
+		}
+	} else {
+		return -1
+	}
+	(mm * 60 + ss) * 1000000 + fracUs
+}
+
+/// Parses standard `[mm:ss.xx]` LRC lyrics into timestamp-sorted `LrcLine` records.
+/// Enforces `MAX_LRC_BYTES` and `MAX_LRC_LINES` limits; ignores malformed/metadata lines.
+pub fun ParseLrc(src: String) -> List[LrcLine] ! MediaError {
+	let bytes = src.Bytes()
+	if bytes.Len() > MAX_LRC_BYTES {
+		return .Err(NewError(.InputTooLarge, "media-player: LRC input exceeds 1 MiB"))
+	}
+	let out = List[LrcLine].WithCapacity(64)
+	let n = bytes.Len()
+	var lineStart: I64 = 0
+	var tsBuf: Array[I64, 16] = Array.Zero()
+	for lineStart < n && out.Len() < MAX_LRC_LINES {
+		var lineEnd = lineStart
+		for lineEnd < n && bytes[lineEnd] != 10u8 && bytes[lineEnd] != 13u8 {
+			lineEnd += 1
+		}
+		var pos = lineStart
+		var tsCount: I64 = 0
+		for pos < lineEnd && bytes[pos] == '[' as U8 && tsCount < 16 {
+			var close = pos + 1
+			for close < lineEnd && bytes[close] != ']' as U8 {
+				close += 1
+			}
+			if close >= lineEnd {
+				break
+			}
+			let ts = ParseLrcTimestampUs(bytes, pos + 1, close)
+			if ts < 0 {
+				break
+			}
+			tsBuf[tsCount] = ts
+			tsCount += 1
+			pos = close + 1
+		}
+		if tsCount > 0 {
+			let text = src.Slice(pos, lineEnd)
+			var ti: I64 = 0
+			for ti < tsCount && out.Len() < MAX_LRC_LINES {
+				out.Push(LrcLine{ ptsUs: tsBuf[ti]; text: text })
+				ti += 1
+			}
+		}
+		lineStart = lineEnd + 1
+		for lineStart < n && (bytes[lineStart] == 10u8 || bytes[lineStart] == 13u8) {
+			lineStart += 1
+		}
+	}
+
+	// Insertion sort ascending by `ptsUs` (stable).
+	var i: I64 = 1
+	for i < out.Len() {
+		let key = out[i]
+		var j = i - 1
+		for j >= 0 && out[j].ptsUs > key.ptsUs {
+			out[j + 1] = out[j]
+			j -= 1
+		}
+		out[j + 1] = key
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Binary-search lookup returning the active LRC line index for `ptsUs`, or `-1` if before first line.
+pub fun LyricAtPtsUs(lines: Slice[LrcLine], ptsUs: I64) -> I64 {
+	let n = lines.Len()
+	if n == 0 || ptsUs < lines[0].ptsUs {
+		return -1
+	}
+	var lo: I64 = 0
+	var hi = n - 1
+	var best: I64 = 0
+	for lo <= hi {
+		let mid = lo + (hi - lo) / 2
+		if lines[mid].ptsUs <= ptsUs {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	best
+}

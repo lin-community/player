@@ -1,0 +1,232 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun IsErrKind[T](res: T ! MediaError, expected: MediaErrorKind) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(e) => e.kind == expected
+	}
+}
+
+fun MakeZeroU8(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestAvSync300FramesDriftUnder40msAndSpeedSeek(t: ^testing.Test) {
+	var sync = AvSynchronizer.New(.AudioMaster)
+	// Simulate 300 frames at 30 fps (33,333 us/frame) with slight realistic jitter (+-8ms).
+	var frame: I64 = 0
+	for frame < 300 {
+		let pts = frame * 33333
+		let jitter = frame * 17 % 16000 - 8000
+		let wall = pts + jitter
+		sync.clock.UpdateAudio(wall, wall)
+		let act = sync.EvaluateVideoFrame(pts, wall)
+		t.Equal(act, .PresentNow)
+		frame += 1
+	}
+	t.Equal(sync.presentedFrames, 300)
+	t.Equal(sync.droppedFrames, 0)
+	t.Assert(sync.maxAbsDriftUs <= 40000)
+
+	// Severely late frame (> 100ms) drops automatically.
+	sync.clock.UpdateAudio(500000, 500000)
+	t.Equal(sync.EvaluateVideoFrame(300000, 500000), .DropLateFrame)
+	t.Equal(sync.droppedFrames, 1)
+
+	// Early frame emits WaitUs scaled by playback speed.
+	sync.clock.SeekTo(0, 1000000)
+	sync.clock.SetSpeed(2.0, 1000000)
+	match sync.EvaluateVideoFrame(100000, 1000000) {
+		.WaitUs(w) => t.Equal(w, 50000)
+		_ => t.Assert(false)
+	}
+	// Speed clamped to [0.25, 4.0].
+	sync.clock.SetSpeed(10.0, 1000000)
+	t.Equal(sync.clock.speed, 4.0)
+	sync.clock.SetSpeed(0.01, 1000000)
+	t.Equal(sync.clock.speed, 0.25)
+
+	// Pause freezes clock and yields DuplicateFrame.
+	sync.clock.Pause(1000000)
+	t.Equal(sync.EvaluateVideoFrame(0, 2000000), .DuplicateFrame)
+	sync.clock.Resume(2000000)
+}
+
+@Test
+fun TestYuv420ToRgbaConversionAndAdversarialBounds(t: ^testing.Test) {
+	// 4x4 pure white limited-range (Y=235, U=128, V=128) and pure black (Y=16, U=128, V=128).
+	let y = MakeZeroU8(16)
+	let u = MakeZeroU8(4)
+	let v = MakeZeroU8(4)
+	var i: I64 = 0
+	for i < 16 {
+		y[i] = if i < 8 { 235u8 } else { 16u8 }
+		i += 1
+	}
+	i = 0
+	for i < 4 {
+		u[i] = 128u8
+		v[i] = 128u8
+		i += 1
+	}
+	let rgba = MakeZeroU8(64)
+	match Yuv420ToRgba8888Into(y.AsSlice(), u.AsSlice(), v.AsSlice(), 4, 4, .Bt601, rgba.AsSlice()) {
+		.Ok(_) => {
+			t.Assert(rgba[0] >= 253u8 && rgba[1] >= 253u8 && rgba[2] >= 253u8 && rgba[3] == 255u8)
+			t.Assert(rgba[60] <= 2u8 && rgba[61] <= 2u8 && rgba[62] <= 2u8 && rgba[63] == 255u8)
+		}
+		.Err(_) => t.Assert(false)
+	}
+	// BT.709 sanity check.
+	match Yuv420ToRgba8888Into(y.AsSlice(), u.AsSlice(), v.AsSlice(), 4, 4, .Bt709, rgba.AsSlice()) {
+		.Ok(_) => t.Assert(rgba[0] >= 253u8 && rgba[3] == 255u8)
+		.Err(_) => t.Assert(false)
+	}
+
+	// Adversarial dimensions & truncated planes rejected.
+	t.Assert(IsErrKind(
+		Yuv420ToRgba8888Into(y.AsSlice(), u.AsSlice(), v.AsSlice(), 0, 0, .Bt601, rgba.AsSlice()),
+		.InvalidDimensions,
+	))
+	t.Assert(IsErrKind(
+		Yuv420ToRgba8888Into(y.AsSlice(), u.AsSlice(), v.AsSlice(), 3, 4, .Bt601, rgba.AsSlice()),
+		.InvalidDimensions,
+	))
+	t.Assert(IsErrKind(
+		Yuv420ToRgba8888Into(y.AsSlice(), u.AsSlice(), v.AsSlice(), 9000, 4, .Bt601, rgba.AsSlice()),
+		.InvalidDimensions,
+	))
+	t.Assert(IsErrKind(
+		Yuv420ToRgba8888Into(y.AsSlice()[0..4], u.AsSlice(), v.AsSlice(), 4, 4, .Bt601, rgba.AsSlice()),
+		.BufferTooSmall,
+	))
+	t.Assert(IsErrKind(
+		Yuv420ToRgba8888Into(y.AsSlice(), u.AsSlice()[0..1], v.AsSlice(), 4, 4, .Bt601, rgba.AsSlice()),
+		.BufferTooSmall,
+	))
+	t.Assert(IsErrKind(
+		Yuv420ToRgba8888Into(y.AsSlice(), u.AsSlice(), v.AsSlice(), 4, 4, .Bt601, rgba.AsSlice()[0..10]),
+		.BufferTooSmall,
+	))
+}
+
+@Test
+fun TestAudioDspEqVuResampleAndLrc(t: ^testing.Test) {
+	let buf: List[F32] = [0.5 as F32, -0.5 as F32, 0.25 as F32, -0.25 as F32]
+	let vu = ComputeVuLevel(buf.AsSlice())
+	t.Assert(vu.peak >= 0.49 as F32 && vu.peak <= 0.51 as F32)
+	t.Assert(vu.rms > 0.3 as F32 && vu.rms < 0.5 as F32)
+
+	// Mute zeroes all samples.
+	ApplyGainBalanceInPlace(buf.AsSlice(), 2, 1.0 as F32, 0.0 as F32, true)
+	t.Equal(buf[0], 0.0 as F32)
+	t.Equal(buf[1], 0.0 as F32)
+
+	// Soft-clip prevents runaway gain values from exceeding [-1.0, 1.0].
+	let hot: List[F32] = [0.9 as F32, -0.9 as F32]
+	ApplyGainBalanceInPlace(hot.AsSlice(), 2, 4.0 as F32, 0.0 as F32, false)
+	t.Assert(hot[0] <= 1.0 as F32 && hot[1] >= -1.0 as F32)
+
+	// 3-band EQ executes cleanly in-place without NaN/Inf.
+	let wave: List[F32] = [0.0 as F32, 0.3 as F32, 0.5 as F32, 0.2 as F32, -0.3 as F32, -0.5 as F32]
+	var eq = ThreeBandEq.New(48000, 3.0, -2.0, 4.0)
+	eq.ProcessInPlace(wave.AsSlice())
+	t.Assert(wave[2] >= -1.0 as F32 && wave[2] <= 1.0 as F32)
+
+	// Linear resampler 48k -> 24k halves frame count.
+	let dst: List[F32] = [0.0 as F32, 0.0 as F32, 0.0 as F32, 0.0 as F32]
+	let src: List[F32] = [
+		0.0 as F32, 0.0 as F32, 0.5 as F32, 0.5 as F32, 1.0 as F32, 1.0 as F32, 0.5 as F32,
+		0.5 as F32,
+	]
+	match ResampleLinearInto(src.AsSlice(), 48000, 24000, 2, dst.AsSlice()) {
+		.Ok(written) => t.Equal(written, 4)
+		.Err(_) => t.Assert(false)
+	}
+
+	// LRC parser (out-of-order, multi-timestamp, metadata, malformed lines).
+	let lrc = """
+		[ti:Test Song]
+		[ar:Lin]
+		[00:10.50]Second
+		[00:02.00][00:20.000]Chorus
+		bad line
+		[99:99.00]Invalid
+
+		"""
+	match ParseLrc(lrc) {
+		.Ok(lines) => {
+			t.Equal(lines.Len(), 3)
+			t.Equal(lines[0].text, "Chorus")
+			t.Equal(lines[0].ptsUs, 2000000)
+			t.Equal(lines[1].text, "Second")
+			t.Equal(lines[2].text, "Chorus")
+			t.Equal(LyricAtPtsUs(lines.AsSlice(), 1000000), -1)
+			t.Equal(LyricAtPtsUs(lines.AsSlice(), 2500000), 0)
+			t.Equal(LyricAtPtsUs(lines.AsSlice(), 12000000), 1)
+			t.Equal(LyricAtPtsUs(lines.AsSlice(), 25000000), 2)
+		}
+		.Err(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestMediaPlayerQueuesSeekAndPlaylist(t: ^testing.Test) {
+	var player = MediaPlayer.New(.AudioMaster)
+	var codec = MockVideoCodec.New(16, 16)
+	player.playlist.Add(PlaylistItem{ id: "1"; title: "Track A"; durationUs: 180000000 })
+	player.playlist.Add(PlaylistItem{ id: "2"; title: "Track B"; durationUs: 200000000 })
+	player.playlist.Add(PlaylistItem{ id: "3"; title: "Track C"; durationUs: 150000000 })
+	player.playlist.repeatMode = .RepeatAll
+	t.Equal(player.playlist.currentIndex, 0)
+	_ = player.playlist.Next()
+	t.Equal(player.playlist.currentIndex, 1)
+	_ = player.playlist.Prev()
+	t.Equal(player.playlist.currentIndex, 0)
+
+	// Push up to MAX_VIDEO_QUEUE, confirm MAX_VIDEO_QUEUE+1 fails with QueueFull.
+	player.Play(0)
+	var i: I64 = 0
+	for i < MAX_VIDEO_QUEUE {
+		let pkt = EncodedPacket{
+			ptsUs: i * 33333
+			dtsUs: i * 33333
+			keyframe: i == 0
+			data: [i as U8]
+		}
+		match player.PushVideoPacket(pkt, var codec) {
+			.Ok(_) => {}
+			.Err(_) => t.Assert(false)
+		}
+		i += 1
+	}
+	let extraPkt = EncodedPacket{
+		ptsUs: 9999999
+		dtsUs: 9999999
+		keyframe: false
+		data: [0u8]
+	}
+	t.Assert(IsErrKind(player.PushVideoPacket(extraPkt, var codec), .QueueFull))
+
+	// TickVideo presents frame 0 at wallUs=0.
+	match player.TickVideo(0) {
+		.Some(f) => t.Equal(f.ptsUs, 0)
+		.None => t.Assert(false)
+	}
+
+	// Seek clears both queues and flushes codec.
+	player.SeekTo(5000000, 1000000, var codec)
+	t.Equal(player.VideoQueueLen(), 0)
+	t.Equal(player.AudioQueueLen(), 0)
+	t.Equal(codec.flushCount, 1)
+	t.Equal(player.sync.clock.CurrentPtsUs(1000000), 5000000)
+}

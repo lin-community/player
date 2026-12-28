@@ -1,0 +1,32 @@
+# media-player
+
+纯 Lin 零依赖跨端音视频播放器核，定义跨层依赖倒置 **`VideoCodec` / `AudioCodec` Trait**（`Spec 84 §2.3 #2`），内置音频主时钟音画同步器（目标漂移 `<= 40 ms`）、定点 `YUV420p -> RGBA8888` 转换、三段 Biquad EQ、VU 电平表与 LRC 歌词同步。100% 纯安全 Lin（零 `unsafe`、零 FFI、零 L4 `hwcodec` 导入）。
+
+## 核心能力
+
+- **`VideoCodec` / `AudioCodec` DIP Trait 与色彩转换（`src/codec.lin`）**：
+  - `trait VideoCodec`（`Name`/`DecodeFrame`/`Flush`）与 `trait AudioCodec`，供 L2 `video` 与 L4 `hwcodec` 向上实现。
+  - 硬安全上限：`MAX_PACKET_BYTES = 16 MiB`、`MAX_FRAME_DIM = 8192`、`MAX_FRAME_PIXELS = 33177600`（8K）、采样率 `[8000, 192000]`、声道 `[1, 8]`、`MAX_AUDIO_SAMPLES = 1048576`。
+  - 内置确定性 `MockVideoCodec` 与零分配定点 BT.601 / BT.709 `Yuv420ToRgba8888Into`。
+- **音频主时钟音画同步器（`src/sync.lin`）**：
+  - `MasterClock`（倍速夹紧 `[0.25, 4.0]`、暂停/恢复/Seek 重置）与 `AvSynchronizer`（`PresentNow`/`WaitUs`/`DropLateFrame`/`DuplicateFrame`，默认 15 ms 同步窗 / 40 ms 最大漂移 / 100 ms 丢帧阈值）。
+- **音频 DSP 与 LRC 歌词同步（`src/audio_dsp.lin`）**：
+  - 原地零分配音量/平衡/软削波、三段 Biquad EQ（120 Hz / 1 kHz / 6 kHz）、线性重采样、RMS/Peak VU 电平表。
+  - 有界 `ParseLrc`（栈上 `Array[I64, 16]` 时间戳缓冲）与 `O(log N)` 二分定位 `LyricAtPtsUs`。
+- **有界 `MediaPlayer` 状态机（`src/player.lin`）**：
+  - 有界抖动队列（`MAX_VIDEO_QUEUE = 64`、`MAX_AUDIO_QUEUE = 128`）、关键帧 `SeekTo`、播放列表（顺序/单曲循环/列表循环/确定性随机）与 FNV-1a `PlaybackHash64()`。
+
+## 基准测试
+
+实测环境：`aarch64-macos`、`lin 0.22.0-dev`、`lin bench --samples 5 --compare p3_base .`：
+
+| 基准项 | 优化前 (`p3_base`) | 优化后 | 变化 | 吞吐率 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchYuv420ToRgba720p` | `6.4 ms` | `6.3 ms` | `-1.1%` | **`559.6 MB/s`** | `0 B` | `0` |
+| `BenchAvSyncStep1000Frames` | `9.4 us` | `9.4 us` | `0.0%` | - | `0 B` | `0` |
+| `BenchAudioGainEq4096Samples` | `58.2 us` | `58.5 us` | `+0.6%` | **`266.9 MB/s`** | `0 B` | `0` |
+| `BenchParseLrc200Lines` | `75.6 us` | `31.7 us` | **`-58.1%`** | **`231.6 MB/s`** | `11.5 KB`（原 `28.5 KB`） | **`4`（原 `406`）** |
+
+## 许可证
+
+采用 Apache License 2.0 许可协议，详见 [LICENSE](LICENSE)。

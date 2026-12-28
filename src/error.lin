@@ -1,0 +1,73 @@
+//! Structured error types for `media-player`.
+
+pub enum MediaErrorKind {
+	InvalidDimensions
+	BufferTooSmall
+	PacketTooLarge
+	InvalidAudioFormat
+	QueueFull
+	DecodeError
+	InputTooLarge
+}
+
+def MediaErrorKind: Eq, ToString {
+	pub fun Eq(self, other: MediaErrorKind) -> Bool {
+		match self {
+			.InvalidDimensions => match other {
+				.InvalidDimensions => true
+				_ => false
+			}
+			.BufferTooSmall => match other {
+				.BufferTooSmall => true
+				_ => false
+			}
+			.PacketTooLarge => match other {
+				.PacketTooLarge => true
+				_ => false
+			}
+			.InvalidAudioFormat => match other {
+				.InvalidAudioFormat => true
+				_ => false
+			}
+			.QueueFull => match other {
+				.QueueFull => true
+				_ => false
+			}
+			.DecodeError => match other {
+				.DecodeError => true
+				_ => false
+			}
+			.InputTooLarge => match other {
+				.InputTooLarge => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidDimensions => "invalid_dimensions"
+			.BufferTooSmall => "buffer_too_small"
+			.PacketTooLarge => "packet_too_large"
+			.InvalidAudioFormat => "invalid_audio_format"
+			.QueueFull => "queue_full"
+			.DecodeError => "decode_error"
+			.InputTooLarge => "input_too_large"
+		}
+	}
+}
+
+pub struct MediaError {
+	pub kind: MediaErrorKind
+	pub message: String
+}
+
+def MediaError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+pub fun NewError(kind: MediaErrorKind, message: String) -> MediaError {
+	MediaError{ kind: kind; message: message }
+}

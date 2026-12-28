@@ -1,0 +1,348 @@
+//! Bounded cross-platform `MediaPlayer` state machine, jitter queues, keyframe seek,
+//! playlist with deterministic shuffle, and FNV-1a `PlaybackHash64()`.
+
+pub const MAX_VIDEO_QUEUE: I64 = 64
+pub const MAX_AUDIO_QUEUE: I64 = 128
+
+pub enum PlayerState {
+	Idle
+	Buffering
+	Playing
+	Paused
+	Seeking
+	Ended
+	Error
+}
+
+def PlayerState: Eq, ToString {
+	pub fun Eq(self, other: PlayerState) -> Bool {
+		match self {
+			.Idle => match other {
+				.Idle => true
+				_ => false
+			}
+			.Buffering => match other {
+				.Buffering => true
+				_ => false
+			}
+			.Playing => match other {
+				.Playing => true
+				_ => false
+			}
+			.Paused => match other {
+				.Paused => true
+				_ => false
+			}
+			.Seeking => match other {
+				.Seeking => true
+				_ => false
+			}
+			.Ended => match other {
+				.Ended => true
+				_ => false
+			}
+			.Error => match other {
+				.Error => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Idle => "idle"
+			.Buffering => "buffering"
+			.Playing => "playing"
+			.Paused => "paused"
+			.Seeking => "seeking"
+			.Ended => "ended"
+			.Error => "error"
+		}
+	}
+}
+
+pub enum RepeatMode {
+	Sequential
+	RepeatOne
+	RepeatAll
+	Shuffle
+}
+
+pub struct PlaylistItem {
+	pub id: String
+	pub title: String
+	pub durationUs: I64
+}
+
+pub struct Playlist {
+	items: List[PlaylistItem]
+	pub currentIndex: I64
+	pub repeatMode: RepeatMode
+	rngState: U64
+}
+
+def Playlist {
+	pub fun New(seed: U64) -> Playlist {
+		Playlist{
+			items: []
+			currentIndex: 0
+			repeatMode: .Sequential
+			rngState: if seed == 0u64 {
+				0x9E3779B97F4A7C15u64
+			} else {
+				seed
+			}
+		}
+	}
+
+	pub fun Add(var self, item: PlaylistItem) {
+		self.items.Push(item)
+	}
+
+	pub fun Len(self) -> I64 {
+		self.items.Len()
+	}
+
+	pub fun Current(self) -> ?PlaylistItem {
+		if self.items.Len() == 0 || self.currentIndex < 0 || self.currentIndex >= self.items.Len() {
+			return .None
+		}
+		.Some(self.items[self.currentIndex])
+	}
+
+	fun NextRandU64(var self) -> U64 {
+		var x = self.rngState
+		x = x ^ (x << 13u64)
+		x = x ^ (x >> 7u64)
+		x = x ^ (x << 17u64)
+		self.rngState = x
+		x
+	}
+
+	pub fun Next(var self) -> ?PlaylistItem {
+		let n = self.items.Len()
+		if n == 0 {
+			return .None
+		}
+		match self.repeatMode {
+			.RepeatOne => {}
+			.Sequential => {
+				if self.currentIndex + 1 < n {
+					self.currentIndex += 1
+				} else {
+					return .None
+				}
+			}
+			.RepeatAll => {
+				self.currentIndex = (self.currentIndex + 1) % n
+			}
+			.Shuffle => {
+				if n > 1 {
+					let step = (self.NextRandU64() % (n - 1) as U64) as I64 + 1
+					self.currentIndex = (self.currentIndex + step) % n
+				}
+			}
+		}
+		.Some(self.items[self.currentIndex])
+	}
+
+	pub fun Prev(var self) -> ?PlaylistItem {
+		let n = self.items.Len()
+		if n == 0 {
+			return .None
+		}
+		self.currentIndex = if self.currentIndex > 0 {
+			self.currentIndex - 1
+		} else {
+			n - 1
+		}
+		.Some(self.items[self.currentIndex])
+	}
+}
+
+fun FnvU64(h: U64, v: U64) -> U64 {
+	(h ^ v) * 1099511628211u64
+}
+
+/// Bounded cross-platform media player state machine.
+pub struct MediaPlayer {
+	pub state: PlayerState
+	pub sync: AvSynchronizer
+	pub volume: F32
+	pub muted: Bool
+	pub playlist: Playlist
+	videoQueue: List[VideoFrame]
+	audioQueue: List[AudioChunk]
+	lastFrameHash: U64
+	lastFramePtsUs: I64
+}
+
+def MediaPlayer {
+	pub fun New(clockSource: ClockSource) -> MediaPlayer {
+		MediaPlayer{
+			state: .Idle
+			sync: AvSynchronizer.New(clockSource)
+			volume: 1.0 as F32
+			muted: false
+			playlist: Playlist.New(0xC0DEC0DEu64)
+			videoQueue: List[VideoFrame].WithCapacity(16)
+			audioQueue: List[AudioChunk].WithCapacity(32)
+			lastFrameHash: 0u64
+			lastFramePtsUs: -1
+		}
+	}
+
+	pub fun VideoQueueLen(self) -> I64 {
+		self.videoQueue.Len()
+	}
+
+	pub fun AudioQueueLen(self) -> I64 {
+		self.audioQueue.Len()
+	}
+
+	pub fun LastFramePtsUs(self) -> I64 {
+		self.lastFramePtsUs
+	}
+
+	pub fun Play(var self, wallUs: I64) {
+		self.sync.clock.Resume(wallUs)
+		self.state = .Playing
+	}
+
+	pub fun Pause(var self, wallUs: I64) {
+		self.sync.clock.Pause(wallUs)
+		self.state = .Paused
+	}
+
+	pub fun Stop(var self) {
+		self.videoQueue.Clear()
+		self.audioQueue.Clear()
+		self.sync.clock.SeekTo(0, 0)
+		self.sync.ResetStats()
+		self.lastFrameHash = 0u64
+		self.lastFramePtsUs = -1
+		self.state = .Idle
+	}
+
+	pub fun SetVolume(var self, v: F32) {
+		self.volume = ClampF32(v, 0.0 as F32, 1.0 as F32)
+	}
+
+	pub fun SetMuted(var self, m: Bool) {
+		self.muted = m
+	}
+
+	pub fun SetSpeed(var self, speed: F64, wallUs: I64) {
+		self.sync.clock.SetSpeed(speed, wallUs)
+	}
+
+	/// Keyframe-aligned seek: clears both jitter queues, flushes decoder, and resets clock.
+	pub fun SeekTo[V](var self, targetPtsUs: I64, wallUs: I64, var codec: V) where V: VideoCodec {
+		self.state = .Seeking
+		self.videoQueue.Clear()
+		self.audioQueue.Clear()
+		codec.Flush()
+		self.sync.clock.SeekTo(targetPtsUs, wallUs)
+		self.sync.ResetStats()
+		self.state = .Playing
+	}
+
+	/// Decodes and enqueues a video packet into the bounded jitter queue.
+	pub fun PushVideoPacket[V](var self, pkt: EncodedPacket, var codec: V) -> Unit ! MediaError where V: VideoCodec {
+		if self.videoQueue.Len() >= MAX_VIDEO_QUEUE {
+			return .Err(NewError(.QueueFull, "media-player: video jitter queue full"))
+		}
+		if let .Some(frame) = try codec.DecodeFrame(pkt) {
+			self.videoQueue.Push(frame)
+		}
+		.Ok(.())
+	}
+
+	/// Enqueues an audio chunk into the bounded audio queue and advances the audio master clock.
+	pub fun PushAudioChunk(var self, chunk: AudioChunk, wallUs: I64) -> Unit ! MediaError {
+		try ValidateAudioChunk(chunk)
+		if self.audioQueue.Len() >= MAX_AUDIO_QUEUE {
+			return .Err(NewError(.QueueFull, "media-player: audio jitter queue full"))
+		}
+		self.audioQueue.Push(chunk)
+		self.sync.clock.UpdateAudio(chunk.ptsUs, wallUs)
+		.Ok(.())
+	}
+
+	fun PopFrontVideo(var self) -> ?VideoFrame {
+		if self.videoQueue.Len() == 0 {
+			return .None
+		}
+		let first = self.videoQueue[0]
+		var i: I64 = 1
+		for i < self.videoQueue.Len() {
+			self.videoQueue[i - 1] = self.videoQueue[i]
+			i += 1
+		}
+		_ = self.videoQueue.Pop()
+		.Some(first)
+	}
+
+	/// Advances video playback by evaluating head frames against the master clock.
+	/// Drops severely late frames automatically and returns the frame to present (if due).
+	pub fun TickVideo(var self, wallUs: I64) -> ?VideoFrame {
+		for self.videoQueue.Len() > 0 {
+			let headPts = self.videoQueue[0].ptsUs
+			let action = self.sync.EvaluateVideoFrame(headPts, wallUs)
+			match action {
+				.DropLateFrame => {
+					_ = self.PopFrontVideo()
+				}
+				.PresentNow => {
+					if let .Some(frame) = self.PopFrontVideo() {
+						var fh: U64 = 14695981039346656037u64
+						fh = FnvU64(fh, frame.width as U64)
+						fh = FnvU64(fh, frame.height as U64)
+						fh = FnvU64(fh, frame.ptsUs as U64)
+						var i: I64 = 0
+						let n = if frame.data.Len() < 64 {
+							frame.data.Len()
+						} else {
+							64
+						}
+						for i < n {
+							fh = FnvU64(fh, frame.data[i] as U64)
+							i += 1
+						}
+						self.lastFrameHash = fh
+						self.lastFramePtsUs = frame.ptsUs
+						return .Some(frame)
+					}
+					return .None
+				}
+				.WaitUs(_) => return .None
+				.DuplicateFrame => return .None
+			}
+		}
+		.None
+	}
+
+	/// Deterministic FNV-1a playback state hash for cross-platform parity verification.
+	pub fun PlaybackHash64(self, wallUs: I64) -> U64 {
+		var h: U64 = 14695981039346656037u64
+		let stCode: U64 = match self.state {
+			.Idle => 0u64
+			.Buffering => 1u64
+			.Playing => 2u64
+			.Paused => 3u64
+			.Seeking => 4u64
+			.Ended => 5u64
+			.Error => 6u64
+		}
+		h = FnvU64(h, stCode)
+		h = FnvU64(h, self.sync.clock.CurrentPtsUs(wallUs) as U64)
+		h = FnvU64(h, self.sync.presentedFrames as U64)
+		h = FnvU64(h, self.sync.droppedFrames as U64)
+		h = FnvU64(h, self.videoQueue.Len() as U64)
+		h = FnvU64(h, self.audioQueue.Len() as U64)
+		h = FnvU64(h, self.lastFrameHash)
+		h = FnvU64(h, self.lastFramePtsUs as U64)
+		h = FnvU64(h, self.playlist.currentIndex as U64)
+		h
+	}
+}
