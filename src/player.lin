@@ -269,6 +269,21 @@ def MediaPlayer {
 		.Ok(.())
 	}
 
+	/// Pops the oldest audio chunk in FIFO order for downstream audio output consumption.
+	pub fun PopAudioChunk(var self) -> ?AudioChunk {
+		if self.audioQueue.Len() == 0 {
+			return .None
+		}
+		let first = self.audioQueue[0]
+		var i: I64 = 1
+		for i < self.audioQueue.Len() {
+			self.audioQueue[i - 1] = self.audioQueue[i]
+			i += 1
+		}
+		_ = self.audioQueue.Pop()
+		.Some(first)
+	}
+
 	fun PopFrontVideo(var self) -> ?VideoFrame {
 		if self.videoQueue.Len() == 0 {
 			return .None

@@ -223,6 +223,42 @@ fun TestMediaPlayerQueuesSeekAndPlaylist(t: ^testing.Test) {
 		.None => t.Assert(false)
 	}
 
+	// Audio FIFO push/pop ordering & empty pop returns None.
+	let c1 = AudioChunk{
+		ptsUs: 1000
+		sampleRate: 48000
+		channels: 2
+		samples: [0.1 as F32, -0.1 as F32]
+	}
+	let c2 = AudioChunk{
+		ptsUs: 2000
+		sampleRate: 48000
+		channels: 2
+		samples: [0.2 as F32, -0.2 as F32]
+	}
+	match player.PushAudioChunk(c1, 1000) {
+		.Ok(_) => {}
+		.Err(_) => t.Assert(false)
+	}
+	match player.PushAudioChunk(c2, 2000) {
+		.Ok(_) => {}
+		.Err(_) => t.Assert(false)
+	}
+	t.Equal(player.AudioQueueLen(), 2)
+	match player.PopAudioChunk() {
+		.Some(c) => t.Equal(c.ptsUs, 1000)
+		.None => t.Assert(false)
+	}
+	match player.PopAudioChunk() {
+		.Some(c) => t.Equal(c.ptsUs, 2000)
+		.None => t.Assert(false)
+	}
+	match player.PopAudioChunk() {
+		.Some(_) => t.Assert(false)
+		.None => {}
+	}
+	t.Equal(player.AudioQueueLen(), 0)
+
 	// Seek clears both queues and flushes codec.
 	player.SeekTo(5000000, 1000000, var codec)
 	t.Equal(player.VideoQueueLen(), 0)
