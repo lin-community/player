@@ -416,7 +416,7 @@ def CodecRegistry {
 			return .Err(NewError(.DecodeError, "media-player: video codec already registered: " + key))
 		}
 		self.videoDecoders.Set(key, decodeFn)
-		self.descriptors.Set(key, CodecDescriptor{ name: key; isVideo: true; description: description })
+		self.descriptors.Set("v:" + key, CodecDescriptor{ name: key; isVideo: true; description: description })
 		.Ok(.())
 	}
 
@@ -435,7 +435,7 @@ def CodecRegistry {
 			return .Err(NewError(.DecodeError, "media-player: audio codec already registered: " + key))
 		}
 		self.audioDecoders.Set(key, decodeFn)
-		self.descriptors.Set(key, CodecDescriptor{ name: key; isVideo: false; description: description })
+		self.descriptors.Set("a:" + key, CodecDescriptor{ name: key; isVideo: false; description: description })
 		.Ok(.())
 	}
 
@@ -573,12 +573,17 @@ def PlaybackPipeline {
 		}
 	}
 
-	/// Pumps queued decoded audio chunks into `sink` without popping or dropping samples on backpressure.
+	/// Pumps queued decoded audio chunks into `sink` without popping or dropping samples
+	/// on format mismatch or sink backpressure.
 	pub fun PumpAudioToSink[S](var self, var sink: S) -> I64 ! MediaError where S: AudioOutputSink {
 		var submitted: I64 = 0
 		for self.player.AudioQueueLen() > 0 {
 			match self.player.PeekAudioChunk() {
 				.Some(chunk) => {
+					try ValidateAudioChunk(chunk)
+					if chunk.sampleRate != sink.SampleRate() || chunk.channels != sink.Channels() {
+						return .Err(NewError(.InvalidAudioFormat, "media-player: audio chunk format mismatches sink"))
+					}
 					let incomingFrames = chunk.samples.Len() / sink.Channels()
 					if incomingFrames > sink.CapacityFrames() - sink.BufferedFrames() {
 						self.backpressureCount += 1

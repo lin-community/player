@@ -194,8 +194,32 @@ fun TestEndToEndPipelineSeekBackpressureSinkAndCodecRegistry(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.kind == .QueueFull)
 	}
 	t.Equal(fullPipe.backpressureCount, 1)
+	// Drain one frame and retry: preserved pendingPacket MUST succeed without drop!
+	t.Assert(fullPipe.player.TickVideo(0).IsSome())
+	match fullPipe.StepDemux(var bpDemux, var vcodec, var acodec, 0) {
+		.Ok(.ConsumedVideo) => t.Equal(fullPipe.player.VideoQueueLen(), MAX_VIDEO_QUEUE)
+		_ => t.Fail("expected pendingPacket to recover cleanly after draining one frame")
+	}
 
-	// 5. Invalid timestamps (negative PTS, dts > pts) fail closed
+	// 4b. PumpAudioToSink format mismatch MUST NOT pop/drop the queued chunk!
+	var mismatchPipe = PlaybackPipeline.New(.AudioMaster)
+	t.Assert(mismatchPipe.player.PushAudioChunk(
+		AudioChunk{
+			sampleRate: 44100
+			channels: 1
+			ptsUs: 0
+			samples: [0.1 as F32, 0.2 as F32]
+		},
+		0,
+	).IsOk())
+	match mismatchPipe.PumpAudioToSink(var sink) {
+		.Ok(_) => t.Fail("expected InvalidAudioFormat on sink format mismatch")
+		.Err(e) => t.Assert(e.kind == .InvalidAudioFormat)
+	}
+	t.Equal(mismatchPipe.player.AudioQueueLen(), 1)
+
+	// 5. Invalid timestamps (negative PTS, dts > pts) MUST fail closed with .InvalidTimestamp on a fresh pipeline!
+	var tsPipe = PlaybackPipeline.New(.ExternalClock)
 	var badDemux1 = MemoryDemuxer.New(
 		[
 			DemuxedPacket{
@@ -206,7 +230,10 @@ fun TestEndToEndPipelineSeekBackpressureSinkAndCodecRegistry(t: ^testing.Test) {
 		],
 		1000,
 	)
-	t.Assert(fullPipe.StepDemux(var badDemux1, var vcodec, var acodec, 0).IsErr())
+	match tsPipe.StepDemux(var badDemux1, var vcodec, var acodec, 0) {
+		.Ok(_) => t.Fail("expected InvalidTimestamp for negative PTS")
+		.Err(e) => t.Assert(e.kind == .InvalidTimestamp)
+	}
 	var badDemux2 = MemoryDemuxer.New(
 		[
 			DemuxedPacket{
@@ -217,7 +244,10 @@ fun TestEndToEndPipelineSeekBackpressureSinkAndCodecRegistry(t: ^testing.Test) {
 		],
 		1000,
 	)
-	t.Assert(fullPipe.StepDemux(var badDemux2, var vcodec, var acodec, 0).IsErr())
+	match tsPipe.StepDemux(var badDemux2, var vcodec, var acodec, 0) {
+		.Ok(_) => t.Fail("expected InvalidTimestamp for dts > pts")
+		.Err(e) => t.Assert(e.kind == .InvalidTimestamp)
+	}
 
 	// 6. Dynamic CodecRegistry registration, dispatch, duplicate & unknown rejection
 	var reg = CodecRegistry.New()
