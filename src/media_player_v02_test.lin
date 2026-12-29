@@ -1,0 +1,241 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeTestPkt(ptsUs: I64, dtsUs: I64, keyframe: Bool, seed: U8) -> EncodedPacket {
+	EncodedPacket{
+		ptsUs: ptsUs
+		dtsUs: dtsUs
+		keyframe: keyframe
+		data: [seed, 1u8, 2u8, 3u8]
+	}
+}
+
+@Test
+fun TestPcmConversionsClampingAndChannelSafety(t: ^testing.Test) {
+	// 1. NaN, +Inf, -Inf, out-of-range F32 -> saturating I16
+	let zeroF = 0.0 as F32
+	let nanVal = zeroF / zeroF
+	let posInf = 1.0 as F32 / zeroF
+	let negInf = -1.0 as F32 / zeroF
+	let rawF32: List[F32] = [nanVal, posInf, negInf, 2.5 as F32, -2.5 as F32, 0.0 as F32]
+	let outI16: List[I16] = []
+	F32ToI16Saturating(rawF32.AsSlice(), outI16)
+	t.Equal(outI16.Len(), 6)
+	t.Equal(outI16[0], 0 as I16) // NaN -> 0
+	t.Equal(outI16[1], 32767 as I16) // +Inf -> max
+	t.Equal(outI16[2], -32767 as I16) // -Inf -> clamped -1.0 * 32767
+	t.Equal(outI16[3], 32767 as I16)
+	t.Equal(outI16[4], -32767 as I16)
+	t.Equal(outI16[5], 0 as I16)
+
+	// 2. I16 -> normalized F32 round-trip boundaries
+	let srcI16: List[I16] = [-32768 as I16, 0 as I16, 32767 as I16]
+	let normF32: List[F32] = []
+	I16ToF32Normalized(srcI16.AsSlice(), normF32)
+	t.Equal(normF32.Len(), 3)
+	t.Assert(normF32[0] <= -0.999 as F32 && normF32[0] >= -1.0 as F32)
+	t.Equal(normF32[1], 0.0 as F32)
+	t.Assert(normF32[2] >= 0.999 as F32 && normF32[2] <= 1.0 as F32)
+
+	// 3. Stereo <-> Mono & invalid channel/alignment rejection
+	let stereo: List[F32] = [0.4 as F32, 0.8 as F32, -0.5 as F32, 0.5 as F32]
+	let mono: List[F32] = []
+	t.Assert(ConvertChannelsF32(stereo.AsSlice(), 2, 1, mono).IsOk())
+	t.Equal(mono.Len(), 2)
+	t.Assert(mono[0] > 0.59 as F32 && mono[0] < 0.61 as F32)
+	t.Assert(mono[1] > -0.01 as F32 && mono[1] < 0.01 as F32)
+
+	let upStereo: List[F32] = []
+	t.Assert(ConvertChannelsF32(mono.AsSlice(), 1, 2, upStereo).IsOk())
+	t.Equal(upStereo.Len(), 4)
+	t.Assert(ConvertChannelsF32([0.1 as F32].AsSlice(), 2, 1, mono).IsErr()) // odd length
+	t.Assert(ConvertChannelsF32(mono.AsSlice(), 4, 2, upStereo).IsErr()) // unsupported ch
+}
+
+@Test
+fun TestEndToEndPipelineSeekBackpressureSinkAndCodecRegistry(t: ^testing.Test) {
+	// 1. StreamSource random-access bounds check
+	var src = MemoryStreamSource.New([10u8, 20u8, 30u8, 40u8])
+	t.Equal(src.LengthBytes(), 4)
+	t.Assert(src.IsSeekable())
+	match src.ReadAt(1, 2) {
+		.Ok(b) => {
+			t.Equal(b.Len(), 2)
+			t.Equal(b[0], 20u8)
+			t.Equal(b[1], 30u8)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Assert(src.ReadAt(-1, 2).IsErr())
+
+	// 2. End-to-end Demuxer -> PlaybackPipeline -> Codecs -> AvSync -> AudioOutputSink + EOS
+	let packets: List[DemuxedPacket] = [
+		DemuxedPacket{
+			streamKind: .Audio
+			codecName: "mock-audio"
+			packet: MakeTestPkt(0, 0, true, 1u8)
+		},
+		DemuxedPacket{
+			streamKind: .Video
+			codecName: "mock-video"
+			packet: MakeTestPkt(0, 0, true, 2u8)
+		},
+		DemuxedPacket{
+			streamKind: .Audio
+			codecName: "mock-audio"
+			packet: MakeTestPkt(40000, 40000, true, 3u8)
+		},
+		DemuxedPacket{
+			streamKind: .Video
+			codecName: "mock-video"
+			packet: MakeTestPkt(40000, 40000, false, 4u8)
+		},
+		DemuxedPacket{
+			streamKind: .Video
+			codecName: "mock-video"
+			packet: MakeTestPkt(80000, 80000, true, 5u8)
+		},
+	]
+	var demux = MemoryDemuxer.New(packets, 120000)
+	var vcodec = MockVideoCodec.New(16, 16)
+	var acodec = match MockAudioCodec.New(48000, 2, 128) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var sink = match HeadlessAudioSink.New(48000, 2, 512) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var pipe = PlaybackPipeline.New(.AudioMaster)
+	pipe.player.Play(0)
+
+	var seenVideo: I64 = 0
+	var seenAudio: I64 = 0
+	var ended = false
+	var step: I64 = 0
+	for step < 10 {
+		match pipe.StepDemux(var demux, var vcodec, var acodec, step * 20000) {
+			.Ok(.ConsumedVideo) => seenVideo += 1
+			.Ok(.ConsumedAudio) => seenAudio += 1
+			.Ok(.EndOfStream) => {
+				ended = true
+				break
+			}
+			.Ok(.IgnoredSubtitle) => {}
+			.Err(e) => {
+				t.Fail("StepDemux failed: " + e.ToString())
+				return
+			}
+		}
+		step += 1
+	}
+	t.Assert(ended)
+	t.Equal(seenVideo, 3)
+	t.Equal(seenAudio, 2)
+	t.Assert(pipe.player.state == .Ended)
+
+	// Pump decoded audio into sink and exercise drain + underrun + pause
+	match pipe.PumpAudioToSink(var sink) {
+		.Ok(frames) => t.Equal(frames, 256)
+		.Err(e) => t.Fail("PumpAudioToSink failed: " + e.ToString())
+	}
+	t.Equal(sink.BufferedFrames(), 256)
+	sink.SetPaused(true)
+	t.Equal(sink.Drain(64), 0)
+	sink.SetPaused(false)
+	t.Equal(sink.Drain(128), 128)
+	t.Equal(sink.Drain(500), 128) // triggers underrun
+	t.Equal(sink.UnderrunCount(), 1)
+
+	// Present first video frame via A/V sync
+	let vf = pipe.player.TickVideo(0)
+	t.Assert(vf.IsSome())
+
+	// 3. SeekAndFlush rewinds demuxer to keyframe, clears queues, flushes codecs, resets sink
+	match pipe.SeekAndFlush(80000, 100000, var demux, var vcodec, var acodec, var sink) {
+		.Ok(ok) => t.Assert(ok)
+		.Err(e) => t.Fail("SeekAndFlush failed: " + e.ToString())
+	}
+	t.Equal(pipe.player.VideoQueueLen(), 0)
+	t.Equal(pipe.player.AudioQueueLen(), 0)
+	t.Equal(vcodec.flushCount, 1)
+	t.Equal(acodec.flushCount, 1)
+	t.Equal(sink.BufferedFrames(), 0)
+	t.Equal(demux.Cursor(), 4) // keyframe at PTS 80000
+
+	// 4. Queue-full backpressure preserves pending packet without silent drop
+	var fullPipe = PlaybackPipeline.New(.ExternalClock)
+	var i: I64 = 0
+	for i < MAX_VIDEO_QUEUE {
+		t.Assert(fullPipe.player
+			.PushVideoPacket(MakeTestPkt(i * 1000, i * 1000, true, 1u8), var vcodec)
+			.IsOk())
+		i += 1
+	}
+	var bpDemux = MemoryDemuxer.New(
+		[
+			DemuxedPacket{
+				streamKind: .Video
+				codecName: "mock-video"
+				packet: MakeTestPkt(99000, 99000, true, 9u8)
+			},
+		],
+		100000,
+	)
+	match fullPipe.StepDemux(var bpDemux, var vcodec, var acodec, 0) {
+		.Ok(_) => t.Fail("expected backpressure QueueFull error")
+		.Err(e) => t.Assert(e.kind == .QueueFull)
+	}
+	t.Equal(fullPipe.backpressureCount, 1)
+
+	// 5. Invalid timestamps (negative PTS, dts > pts) fail closed
+	var badDemux1 = MemoryDemuxer.New(
+		[
+			DemuxedPacket{
+				streamKind: .Video
+				codecName: "mock-video"
+				packet: MakeTestPkt(-1, 0, true, 0u8)
+			},
+		],
+		1000,
+	)
+	t.Assert(fullPipe.StepDemux(var badDemux1, var vcodec, var acodec, 0).IsErr())
+	var badDemux2 = MemoryDemuxer.New(
+		[
+			DemuxedPacket{
+				streamKind: .Video
+				codecName: "mock-video"
+				packet: MakeTestPkt(100, 200, true, 0u8)
+			},
+		],
+		1000,
+	)
+	t.Assert(fullPipe.StepDemux(var badDemux2, var vcodec, var acodec, 0).IsErr())
+
+	// 6. Dynamic CodecRegistry registration, dispatch, duplicate & unknown rejection
+	var reg = CodecRegistry.New()
+	t.Assert(reg.RegisterVideo("custom-v", "test video decoder") { pkt =>
+		.Ok(.Some(VideoFrame{
+			width: 2
+			height: 2
+			ptsUs: pkt.ptsUs
+			format: .Rgba8888
+			data: [0u8, 0u8, 0u8, 255u8]
+		}))
+	}.IsOk())
+	t.Assert(reg.HasVideo("CUSTOM-V"))
+	t.Assert(reg.RegisterVideo("custom-v", "dup", _p => .Ok(.None)).IsErr())
+	t.Assert(reg.RegisterVideo("", "empty", _p => .Ok(.None)).IsErr())
+	t.Assert(reg.DecodeVideo("unknown", MakeTestPkt(0, 0, true, 0u8)).IsErr())
+	match reg.DecodeVideo("custom-v", MakeTestPkt(1234, 1234, true, 0u8)) {
+		.Ok(.Some(f)) => t.Equal(f.ptsUs, 1234)
+		_ => t.Fail("CodecRegistry dispatch failed")
+	}
+}

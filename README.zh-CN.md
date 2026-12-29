@@ -14,7 +14,12 @@
   - 原地零分配音量/平衡/软削波、三段 Biquad EQ（120 Hz / 1 kHz / 6 kHz）、线性重采样、RMS/Peak VU 电平表。
   - 有界 `ParseLrc`（栈上 `Array[I64, 16]` 时间戳缓冲）与 `O(log N)` 二分定位 `LyricAtPtsUs`。
 - **有界 `MediaPlayer` 状态机（`src/player.lin`）**：
-  - 有界抖动队列（`MAX_VIDEO_QUEUE = 64`、`MAX_AUDIO_QUEUE = 128`）、关键帧 `SeekTo`、播放列表（顺序/单曲循环/列表循环/确定性随机）与 FNV-1a `PlaybackHash64()`。
+  - 有界抖动队列（`MAX_VIDEO_QUEUE = 64`、`MAX_AUDIO_QUEUE = 128`）、关键帧 `SeekTo`、`PeekAudioChunk`/`PopAudioChunk`、播放列表（顺序/单曲循环/列表循环/确定性随机）与 FNV-1a `PlaybackHash64()`。
+- **流式解复用管线、PCM 安全转换与动态注册表（`src/pipeline.lin`、`src/pcm.lin`）**：
+  - `trait StreamSource`（`MemoryStreamSource`）、`trait Demuxer`（`MemoryDemuxer`）、`trait AudioOutputSink`（`HeadlessAudioSink` 暂停/排空/欠载计数）及 `MockAudioCodec`。
+  - `CodecRegistry`：动态注册与派发音视频解码回调（拒绝空名、重名与未知编解码器）。
+  - `PlaybackPipeline`：串联 `Demux -> Decode -> Sync -> AudioOutputSink`，强制时间戳校验（`ptsUs >= 0`、`dtsUs >= 0`、`dtsUs <= ptsUs`）、零丢包背压（队列满与 Sink 满前均不吞包）、EOS 状态收敛与原子 `SeekAndFlush`。
+  - 安全 PCM 转换工具：`ClampUnitF32`、`F32ToI16Saturating`（`NaN`/`±Inf`/越界饱和钳位）、`I16ToF32Normalized`、单双声道互转 `ConvertChannelsF32`。
 
 ## 基准测试
 

@@ -269,6 +269,14 @@ def MediaPlayer {
 		.Ok(.())
 	}
 
+	/// Peeks at the oldest audio chunk in FIFO order without removing it.
+	pub fun PeekAudioChunk(self) -> ?AudioChunk {
+		if self.audioQueue.Len() == 0 {
+			return .None
+		}
+		.Some(self.audioQueue[0])
+	}
+
 	/// Pops the oldest audio chunk in FIFO order for downstream audio output consumption.
 	pub fun PopAudioChunk(var self) -> ?AudioChunk {
 		if self.audioQueue.Len() == 0 {

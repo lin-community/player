@@ -8,6 +8,11 @@ pub enum MediaErrorKind {
 	QueueFull
 	DecodeError
 	InputTooLarge
+	EndOfStream
+	InvalidTimestamp
+	CodecNotFound
+	Backpressure
+	SourceError
 }
 
 def MediaErrorKind: Eq, ToString {
@@ -41,6 +46,26 @@ def MediaErrorKind: Eq, ToString {
 				.InputTooLarge => true
 				_ => false
 			}
+			.EndOfStream => match other {
+				.EndOfStream => true
+				_ => false
+			}
+			.InvalidTimestamp => match other {
+				.InvalidTimestamp => true
+				_ => false
+			}
+			.CodecNotFound => match other {
+				.CodecNotFound => true
+				_ => false
+			}
+			.Backpressure => match other {
+				.Backpressure => true
+				_ => false
+			}
+			.SourceError => match other {
+				.SourceError => true
+				_ => false
+			}
 		}
 	}
 
@@ -53,6 +78,11 @@ def MediaErrorKind: Eq, ToString {
 			.QueueFull => "queue_full"
 			.DecodeError => "decode_error"
 			.InputTooLarge => "input_too_large"
+			.EndOfStream => "end_of_stream"
+			.InvalidTimestamp => "invalid_timestamp"
+			.CodecNotFound => "codec_not_found"
+			.Backpressure => "backpressure"
+			.SourceError => "source_error"
 		}
 	}
 }

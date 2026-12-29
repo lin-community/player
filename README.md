@@ -17,7 +17,12 @@ Pure-Lin zero-dependency cross-platform media player core with the cross-layer *
   - Bounded `ParseLrc` (`MAX_LRC_BYTES = 1 MiB`, `MAX_LRC_LINES = 8192`, stack `Array[I64, 16]` timestamp buffer) and `O(log N)` binary-search `LyricAtPtsUs`.
 - **Bounded `MediaPlayer` State Machine (`src/player.lin`)**:
   - `Idle`, `Buffering`, `Playing`, `Paused`, `Seeking`, `Ended`, `Error`.
-  - Bounded jitter queues (`MAX_VIDEO_QUEUE = 64`, `MAX_AUDIO_QUEUE = 128`), keyframe-aligned `SeekTo` flushing both queues and calling `codec.Flush()`, `Playlist` (Sequential / RepeatOne / RepeatAll / deterministic Shuffle), and FNV-1a `PlaybackHash64()`.
+  - Bounded jitter queues (`MAX_VIDEO_QUEUE = 64`, `MAX_AUDIO_QUEUE = 128`), keyframe-aligned `SeekTo` flushing both queues and calling `codec.Flush()`, `PeekAudioChunk` / `PopAudioChunk`, `Playlist` (Sequential / RepeatOne / RepeatAll / deterministic Shuffle), and FNV-1a `PlaybackHash64()`.
+- **Streaming Pipeline, PCM Safety & Dynamic Registry (`src/pipeline.lin`, `src/pcm.lin`)**:
+  - `trait StreamSource` (`MemoryStreamSource`), `trait Demuxer` (`MemoryDemuxer`), `trait AudioOutputSink` (`HeadlessAudioSink` with pause/drain/underrun tracking), and `MockAudioCodec`.
+  - `CodecRegistry`: dynamic video/audio decoder registration and lookup (rejects empty/duplicate/unknown names).
+  - `PlaybackPipeline`: bounded `Demux -> Decode -> Sync -> AudioOutputSink` loop with strict timestamp validation (`ptsUs >= 0`, `dtsUs >= 0`, `dtsUs <= ptsUs`), zero-drop queue/sink backpressure, EOS transition, and atomic `SeekAndFlush`.
+  - Safe PCM converters: `ClampUnitF32`, `F32ToI16Saturating` (`NaN`/`±Inf`/over-range clamping), `I16ToF32Normalized`, `MixStereoToMonoF32`, `UpmixMonoToStereoF32`, and `ConvertChannelsF32`.
 
 ## Benchmarks
 

@@ -1,0 +1,119 @@
+//! Safe PCM format conversion utilities (`F32 <-> I16`, mono <-> stereo)
+//! with NaN/Inf/out-of-range saturating clamping and strict alignment validation.
+
+/// Clamps an `F32` audio sample safely into `[-1.0, 1.0]`, mapping `NaN` to `0.0`,
+/// `+Inf` to `1.0`, and `-Inf` to `-1.0`.
+@Inline
+pub fun ClampUnitF32(v: F32) -> F32 {
+	if !(v == v) {
+		return 0.0 as F32
+	}
+	if v > 1.0 as F32 {
+		1.0 as F32
+	} else if v < -1.0 as F32 {
+		-1.0 as F32
+	} else {
+		v
+	}
+}
+
+/// Converts normalized `F32` PCM samples to signed 16-bit PCM (`[-32768, 32767]`)
+/// with saturating clamping against `NaN`, `±Inf`, and over-range values.
+pub fun F32ToI16Saturating(samples: Slice[F32], out: List[I16]) {
+	out.Clear()
+	let n = samples.Len()
+	out.Reserve(n)
+	var i: I64 = 0
+	for i < n {
+		let c = ClampUnitF32(samples[i])
+		let scaled = c as F64 * 32767.0
+		let q: I64 = if scaled <= -32768.0 {
+			-32768
+		} else if scaled >= 32767.0 {
+			32767
+		} else if scaled >= 0.0 {
+			(scaled + 0.5) as I64
+		} else {
+			(scaled - 0.5) as I64
+		}
+		out.Push(q as I16)
+		i += 1
+	}
+}
+
+/// Converts signed 16-bit PCM samples (`[-32768, 32767]`) into normalized `F32` (`[-1.0, 1.0]`).
+pub fun I16ToF32Normalized(samples: Slice[I16], out: List[F32]) {
+	out.Clear()
+	let n = samples.Len()
+	out.Reserve(n)
+	var i: I64 = 0
+	for i < n {
+		let s = samples[i] as F64
+		let v = if s < 0.0 { s / 32768.0 } else { s / 32767.0 }
+		out.Push(v as F32)
+		i += 1
+	}
+}
+
+/// Downmixes interleaved stereo (`2ch`) `F32` PCM into mono (`1ch`) with safe clamping.
+pub fun MixStereoToMonoF32(samples: Slice[F32], out: List[F32]) -> Unit ! MediaError {
+	if samples.Len() % 2 != 0 {
+		return .Err(NewError(.InvalidAudioFormat, "media-player: stereo PCM sample count must be even"))
+	}
+	out.Clear()
+	let frames = samples.Len() / 2
+	out.Reserve(frames)
+	var i: I64 = 0
+	for i < frames {
+		let l = ClampUnitF32(samples[i * 2])
+		let r = ClampUnitF32(samples[i * 2 + 1])
+		out.Push(((l as F64 + r as F64) * 0.5) as F32)
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Upmixes mono (`1ch`) `F32` PCM into interleaved stereo (`2ch`) with safe clamping.
+pub fun UpmixMonoToStereoF32(samples: Slice[F32], out: List[F32]) {
+	out.Clear()
+	let n = samples.Len()
+	out.Reserve(n * 2)
+	var i: I64 = 0
+	for i < n {
+		let c = ClampUnitF32(samples[i])
+		out.Push(c)
+		out.Push(c)
+		i += 1
+	}
+}
+
+/// Converts interleaved `F32` PCM between mono (`1ch`) and stereo (`2ch`), or clamps in-place
+/// when `srcChannels == dstChannels`. Rejects unsupported layouts or unaligned buffers.
+pub fun ConvertChannelsF32(
+	samples: Slice[F32],
+	srcChannels: I64,
+	dstChannels: I64,
+	out: List[F32],
+) -> Unit ! MediaError {
+	if srcChannels < 1 || srcChannels > 2 || dstChannels < 1 || dstChannels > 2 {
+		return .Err(NewError(.InvalidAudioFormat, "media-player: only mono/stereo PCM conversion is supported"))
+	}
+	if samples.Len() % srcChannels != 0 {
+		return .Err(NewError(.InvalidAudioFormat, "media-player: PCM sample count not aligned to srcChannels"))
+	}
+	if srcChannels == dstChannels {
+		out.Clear()
+		out.Reserve(samples.Len())
+		var i: I64 = 0
+		for i < samples.Len() {
+			out.Push(ClampUnitF32(samples[i]))
+			i += 1
+		}
+		return .Ok(.())
+	}
+	if srcChannels == 2 && dstChannels == 1 {
+		return MixStereoToMonoF32(samples, out)
+	}
+	UpmixMonoToStereoF32(samples, out)
+	.Ok(.())
+}
