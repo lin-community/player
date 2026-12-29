@@ -8,6 +8,9 @@ pub const MAX_LRC_LINES: I64 = 8192
 
 @Inline
 fun ClampF32(v: F32, lo: F32, hi: F32) -> F32 {
+	if v != v {
+		return lo
+	}
 	if v < lo {
 		lo
 	} else if v > hi {
@@ -20,6 +23,9 @@ fun ClampF32(v: F32, lo: F32, hi: F32) -> F32 {
 @Inline
 fun SoftClip(x: F32) -> F32 {
 	// Fast smooth soft clipper: identity-like inside [-0.8, 0.8], asymptotes inside [-1.0, 1.0].
+	if x != x {
+		return 0.0 as F32
+	}
 	if x > 1.0 as F32 {
 		return 1.0 as F32
 	}
@@ -177,11 +183,12 @@ pub fun ResampleLinearInto(
 		return .Ok(0)
 	}
 	let srcFrames = src.Len() / channels
-	let estFrames = srcFrames * dstRate / srcRate
-	let dstFrames = if estFrames > MAX_AUDIO_SAMPLES / channels {
-		MAX_AUDIO_SAMPLES / channels
+	let maxDstFrames = MAX_AUDIO_SAMPLES / channels
+	let estF = srcFrames as F64 * (dstRate as F64 / srcRate as F64)
+	let dstFrames = if !math.IsFinite(estF) || estF >= maxDstFrames as F64 {
+		maxDstFrames
 	} else {
-		estFrames
+		estF as I64
 	}
 	if dstOut.Len() < dstFrames * channels {
 		return .Err(NewError(.BufferTooSmall, "player: resample output buffer too small"))
@@ -226,6 +233,10 @@ pub fun ComputeVuLevel(samples: Slice[F32]) -> VuLevel {
 	var i: I64 = 0
 	for i < n {
 		let v = samples[i]
+		if !math.IsFinite(v as F64) {
+			i += 1
+			continue
+		}
 		let av = if v < 0.0 as F32 { -v } else { v }
 		if av > peak {
 			peak = av

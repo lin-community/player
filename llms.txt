@@ -1,0 +1,170 @@
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `player`
+Zero-allocation audio DSP pipeline (gain/balance/soft-clip, 3-band Biquad EQ,
+- `pub const MAX_LRC_BYTES: I64`
+- `pub const MAX_LRC_LINES: I64`
+- `pub fun ApplyGainBalanceInPlace(samples: Slice[F32], channels: I64, gain: F32, balance: F32, muted: Bool)` — Applies gain, stereo balance (`-1.0` left .. `+1.0` right), mute, and soft clipping in-place.
+- `pub struct BiquadFilter { pub b0: F64 pub b1: F64 pub b2: F64 pub a1: F64 pub a2: F64 /* private fields */ }` — Direct Form II transposed biquad filter state (per channel).
+- `pub fun BiquadFilter.Identity() -> BiquadFilter`
+- `pub fun BiquadFilter.Peaking(sampleRate: F64, freqHz: F64, q: F64, gainDb: F64) -> BiquadFilter` — RBJ Audio EQ Cookbook peaking EQ coefficients.
+- `pub fun BiquadFilter.ProcessSample(var self, x: F64) -> F64`
+- `pub struct ThreeBandEq { pub bass: BiquadFilter pub mid: BiquadFilter pub treble: BiquadFilter }` — 3-band stereo/mono EQ (Bass 120 Hz / Mid 1 kHz / Treble 6 kHz).
+- `pub fun ThreeBandEq.New(sampleRate: I64, bassDb: F64, midDb: F64, trebleDb: F64) -> ThreeBandEq`
+- `pub fun ThreeBandEq.ProcessInPlace(var self, samples: Slice[F32])`
+- `pub fun ResampleLinearInto(src: Slice[F32], srcRate: I64, dstRate: I64, channels: I64, dstOut: Slice[F32]) -> Result[I64,MediaError]` — Linear interleaved audio resampler into caller buffer; returns samples written.
+- `pub struct VuLevel { pub rms: F32 pub peak: F32 }` — RMS and Peak VU meter reading (`[0.0, 1.0+]`).
+- `pub fun ComputeVuLevel(samples: Slice[F32]) -> VuLevel`
+- `pub struct LrcLine { pub ptsUs: I64 pub text: String }`
+- `pub fun ParseLrc(src: String) -> Result[List[LrcLine],MediaError]` — Parses standard `[mm:ss.xx]` LRC lyrics into timestamp-sorted `LrcLine` records.
+- `pub fun LyricAtPtsUs(lines: Slice[LrcLine], ptsUs: I64) -> I64` — Binary-search lookup returning the active LRC line index for `ptsUs`, or `-1` if before first line.
+- `pub const MAX_PACKET_BYTES: I64`
+- `pub const MAX_FRAME_DIM: I64`
+- `pub const MAX_FRAME_PIXELS: I64`
+- `pub const MIN_SAMPLE_RATE: I64`
+- `pub const MAX_SAMPLE_RATE: I64`
+- `pub const MIN_CHANNELS: I64`
+- `pub const MAX_CHANNELS: I64`
+- `pub const MAX_AUDIO_SAMPLES: I64`
+- `pub enum PixelFormat { Rgba8888 Yuv420p }`
+- `pub fun PixelFormat.Eq(self, other: PixelFormat) -> Bool`
+- `pub enum ColorMatrix { Bt601 Bt709 }`
+- `pub struct EncodedPacket { pub ptsUs: I64 pub dtsUs: I64 pub keyframe: Bool pub data: List[U8] }`
+- `pub struct VideoFrame { pub width: I64 pub height: I64 pub ptsUs: I64 pub format: PixelFormat pub data: List[U8] }`
+- `pub struct AudioChunk { pub sampleRate: I64 pub channels: I64 pub ptsUs: I64 pub samples: List[F32] }`
+- `pub fun ValidatePacket(pkt: EncodedPacket) -> Result[Unit,MediaError]` — Validates packet byte length against `MAX_PACKET_BYTES`.
+- `pub fun ValidateFrameDims(width: I64, height: I64) -> Result[Unit,MediaError]` — Validates video dimensions against `MAX_FRAME_DIM` and `MAX_FRAME_PIXELS` without overflow.
+- `pub fun ValidateAudioChunk(chunk: AudioChunk) -> Result[Unit,MediaError]` — Validates audio chunk format bounds.
+- `pub trait VideoCodec { fun Name(self) -> String fun DecodeFrame(var self, pkt: EncodedPacket) -> Result[Option[VideoFrame],MediaError] fun Flush(var self) }` — Cross-layer DIP trait for video decoders (`Spec 84 §2.3 #2`).
+- `pub trait AudioCodec { fun Name(self) -> String fun DecodeChunk(var self, pkt: EncodedPacket) -> Result[Option[AudioChunk],MediaError] fun Flush(var self) }` — Cross-layer DIP trait for audio decoders.
+- `pub struct MockVideoCodec { pub defaultW: I64 pub defaultH: I64 pub decodedCount: I64 pub flushCount: I64 }` — Deterministic headless `VideoCodec` for CI and cross-platform parity verification.
+- `pub fun MockVideoCodec.New(width: I64, height: I64) -> MockVideoCodec`
+- `pub fun MockVideoCodec.Name(self) -> String`
+- `pub fun MockVideoCodec.DecodeFrame(var self, pkt: EncodedPacket) -> Result[Option[VideoFrame],MediaError]`
+- `pub fun MockVideoCodec.Flush(var self)`
+- `pub fun Yuv420ToRgba8888Into(yPlane: Slice[U8], uPlane: Slice[U8], vPlane: Slice[U8], width: I64, height: I64, matrix: ColorMatrix, rgbaOut: Slice[U8]) -> Result[Unit,MediaError]` — Integer fixed-point BT.601 / BT.709 `YUV420p` -> `RGBA8888` conversion into caller buffer.
+- `pub enum MediaErrorKind { InvalidDimensions BufferTooSmall PacketTooLarge InvalidAudioFormat QueueFull DecodeError InputTooLarge EndOfStream InvalidTimestamp CodecNotFound Backpressure SourceError }`
+- `pub fun MediaErrorKind.Eq(self, other: MediaErrorKind) -> Bool`
+- `pub fun MediaErrorKind.ToString(self) -> String`
+- `pub struct MediaError { pub kind: MediaErrorKind pub message: String }`
+- `pub fun MediaError.ToString(self) -> String`
+- `pub fun NewError(kind: MediaErrorKind, message: String) -> MediaError`
+- `pub fun ClampUnitF32(v: F32) -> F32` — Clamps an `F32` audio sample safely into `[-1.0, 1.0]`, mapping `NaN` to `0.0`,
+- `pub fun F32ToI16Saturating(samples: Slice[F32], out: List[I16])` — Converts normalized `F32` PCM samples to signed 16-bit PCM (`[-32768, 32767]`)
+- `pub fun I16ToF32Normalized(samples: Slice[I16], out: List[F32])` — Converts signed 16-bit PCM samples (`[-32768, 32767]`) into normalized `F32` (`[-1.0, 1.0]`).
+- `pub fun MixStereoToMonoF32(samples: Slice[F32], out: List[F32]) -> Result[Unit,MediaError]` — Downmixes interleaved stereo (`2ch`) `F32` PCM into mono (`1ch`) with safe clamping.
+- `pub fun UpmixMonoToStereoF32(samples: Slice[F32], out: List[F32])` — Upmixes mono (`1ch`) `F32` PCM into interleaved stereo (`2ch`) with safe clamping.
+- `pub fun ConvertChannelsF32(samples: Slice[F32], srcChannels: I64, dstChannels: I64, out: List[F32]) -> Result[Unit,MediaError]` — Converts interleaved `F32` PCM between mono (`1ch`) and stereo (`2ch`), or clamps in-place
+- `pub enum StreamKind { Video Audio Subtitle }` — Elementary stream type carried by a `DemuxedPacket`.
+- `pub fun StreamKind.Eq(self, other: StreamKind) -> Bool`
+- `pub struct DemuxedPacket { pub streamKind: StreamKind pub codecName: String pub packet: EncodedPacket }` — Demuxed elementary stream packet with codec identifier and presentation/decode timestamps.
+- `pub fun ValidateDemuxedPacket(dp: DemuxedPacket) -> Result[Unit,MediaError]` — Validates packet byte budget and monotonic/sane timestamps (`ptsUs >= 0`, `dtsUs >= 0`, `dtsUs <= ptsUs`).
+- `pub trait StreamSource { fun LengthBytes(self) -> I64 fun ReadAt(var self, offset: I64, maxBytes: I64) -> Result[List[U8],MediaError] fun IsSeekable(self) -> Bool }` — Random-access or live byte stream source feeding a `Demuxer`.
+- `pub trait Demuxer { fun NextPacket(var self) -> Result[Option[DemuxedPacket],MediaError] fun Seek(var self, targetPtsUs: I64) -> Result[Bool,MediaError] fun DurationUs(self) -> I64 fun HasEnded(self) -> Bool }` — Container demuxer emitting elementary `DemuxedPacket` frames with optional seek support.
+- `pub struct MemoryStreamSource { /* private fields */ }` — Deterministic in-memory `StreamSource` for tests, WASM, and embedded buffers.
+- `pub fun MemoryStreamSource.New(data: List[U8]) -> MemoryStreamSource`
+- `pub fun MemoryStreamSource.LengthBytes(self) -> I64`
+- `pub fun MemoryStreamSource.ReadAt(var self, offset: I64, maxBytes: I64) -> Result[List[U8],MediaError]`
+- `pub fun MemoryStreamSource.IsSeekable(self) -> Bool`
+- `pub struct MemoryDemuxer { /* private fields */ }` — Deterministic in-memory `Demuxer` emitting packets in sequence with keyframe-aware seek.
+- `pub fun MemoryDemuxer.New(packets: List[DemuxedPacket], durationUs: I64) -> MemoryDemuxer`
+- `pub fun MemoryDemuxer.Cursor(self) -> I64`
+- `pub fun MemoryDemuxer.NextPacket(var self) -> Result[Option[DemuxedPacket],MediaError]`
+- `pub fun MemoryDemuxer.Seek(var self, targetPtsUs: I64) -> Result[Bool,MediaError]`
+- `pub fun MemoryDemuxer.DurationUs(self) -> I64`
+- `pub fun MemoryDemuxer.HasEnded(self) -> Bool`
+- `pub trait AudioOutputSink { fun SampleRate(self) -> I64 fun Channels(self) -> I64 fun BufferedFrames(self) -> I64 fun CapacityFrames(self) -> I64 fun UnderrunCount(self) -> I64 fun IsPaused(self) -> Bool fun WriteChunk(var self, chunk: AudioChunk) -> Result[I64,MediaError] fun Drain(var self, maxFrames: I64) -> I64 fun SetPaused(var self, paused: Bool) fun Reset(var self) }` — Cross-platform audio output device DIP trait tracking buffering, pause, drain, and underruns.
+- `pub struct HeadlessAudioSink { pub totalFramesWritten: I64 pub totalFramesDrained: I64 pub lastPtsUs: I64 /* private fields */ }` — Deterministic headless `AudioOutputSink` for CI, testing, and WASM environments.
+- `pub fun HeadlessAudioSink.New(sampleRate: I64, channels: I64, capacityFrames: I64) -> Result[HeadlessAudioSink,MediaError]`
+- `pub fun HeadlessAudioSink.SampleRate(self) -> I64`
+- `pub fun HeadlessAudioSink.Channels(self) -> I64`
+- `pub fun HeadlessAudioSink.BufferedFrames(self) -> I64`
+- `pub fun HeadlessAudioSink.CapacityFrames(self) -> I64`
+- `pub fun HeadlessAudioSink.UnderrunCount(self) -> I64`
+- `pub fun HeadlessAudioSink.IsPaused(self) -> Bool`
+- `pub fun HeadlessAudioSink.WriteChunk(var self, chunk: AudioChunk) -> Result[I64,MediaError]`
+- `pub fun HeadlessAudioSink.Drain(var self, maxFrames: I64) -> I64`
+- `pub fun HeadlessAudioSink.SetPaused(var self, paused: Bool)`
+- `pub fun HeadlessAudioSink.Reset(var self)`
+- `pub struct MockAudioCodec { pub sampleRate: I64 pub channels: I64 pub framesPerPacket: I64 pub decodedCount: I64 pub flushCount: I64 }` — Deterministic headless `AudioCodec` generating bounded clamped ramp samples per packet.
+- `pub fun MockAudioCodec.New(sampleRate: I64, channels: I64, framesPerPacket: I64) -> Result[MockAudioCodec,MediaError]`
+- `pub fun MockAudioCodec.Name(self) -> String`
+- `pub fun MockAudioCodec.DecodeChunk(var self, pkt: EncodedPacket) -> Result[Option[AudioChunk],MediaError]`
+- `pub fun MockAudioCodec.Flush(var self)`
+- `pub struct CodecDescriptor { pub name: String pub isVideo: Bool pub description: String }` — Metadata describing a registered audio or video decoder.
+- `pub struct CodecRegistry { /* private fields */ }` — Dynamic decoder registry supporting pluggable pure-Lin video/audio decode callbacks.
+- `pub fun CodecRegistry.New() -> CodecRegistry`
+- `pub fun CodecRegistry.RegisterVideo(var self, name: String, description: String, decodeFn: Func(EncodedPacket)->Result[Option[VideoFrame],MediaError]) -> Result[Unit,MediaError]` — Registers a video decoder callback under `name` (rejects empty/duplicate names).
+- `pub fun CodecRegistry.RegisterAudio(var self, name: String, description: String, decodeFn: Func(EncodedPacket)->Result[Option[AudioChunk],MediaError]) -> Result[Unit,MediaError]` — Registers an audio decoder callback under `name` (rejects empty/duplicate names).
+- `pub fun CodecRegistry.HasVideo(self, name: String) -> Bool`
+- `pub fun CodecRegistry.HasAudio(self, name: String) -> Bool`
+- `pub fun CodecRegistry.DecodeVideo(self, name: String, pkt: EncodedPacket) -> Result[Option[VideoFrame],MediaError]`
+- `pub fun CodecRegistry.DecodeAudio(self, name: String, pkt: EncodedPacket) -> Result[Option[AudioChunk],MediaError]`
+- `pub enum PipelineStepStatus { ConsumedVideo ConsumedAudio IgnoredSubtitle EndOfStream }` — Step outcome returned by `PlaybackPipeline.StepDemux`.
+- `pub fun PipelineStepStatus.Eq(self, other: PipelineStepStatus) -> Bool`
+- `pub struct PlaybackPipeline { pub player: MediaPlayer pub demuxedPackets: I64 pub backpressureCount: I64 pub sinkFramesSubmitted: I64 /* private fields */ }` — Bounded streaming playback pipeline linking `Demuxer -> VideoCodec/AudioCodec -> MediaPlayer -> AudioOutputSink`.
+- `pub fun PlaybackPipeline.New(clockSource: ClockSource) -> PlaybackPipeline`
+- `pub fun PlaybackPipeline.StepDemux[D, V, A](var self, var demux: D, var vcodec: V, var acodec: A, wallUs: I64) -> Result[PipelineStepStatus,MediaError]` — Pulls at most one packet from `demux`, validates timestamps/bounds, and decodes into the
+- `pub fun PlaybackPipeline.PumpAudioToSink[S](var self, var sink: S) -> Result[I64,MediaError]` — Pumps queued decoded audio chunks into `sink` without popping or dropping samples
+- `pub fun PlaybackPipeline.SeekAndFlush[D, V, A, S](var self, targetPtsUs: I64, wallUs: I64, var demux: D, var vcodec: V, var acodec: A, var sink: S) -> Result[Bool,MediaError]` — Atomically seeks the demuxer, clears pending/jitter queues, flushes codecs, and resets the sink.
+- `pub const MAX_VIDEO_QUEUE: I64`
+- `pub const MAX_AUDIO_QUEUE: I64`
+- `pub enum PlayerState { Idle Buffering Playing Paused Seeking Ended Error }`
+- `pub fun PlayerState.Eq(self, other: PlayerState) -> Bool`
+- `pub fun PlayerState.ToString(self) -> String`
+- `pub enum RepeatMode { Sequential RepeatOne RepeatAll Shuffle }`
+- `pub struct PlaylistItem { pub id: String pub title: String pub durationUs: I64 }`
+- `pub struct Playlist { pub currentIndex: I64 pub repeatMode: RepeatMode /* private fields */ }`
+- `pub fun Playlist.New(seed: U64) -> Playlist`
+- `pub fun Playlist.Add(var self, item: PlaylistItem)`
+- `pub fun Playlist.Len(self) -> I64`
+- `pub fun Playlist.Current(self) -> Option[PlaylistItem]`
+- `pub fun Playlist.Next(var self) -> Option[PlaylistItem]`
+- `pub fun Playlist.Prev(var self) -> Option[PlaylistItem]`
+- `pub struct MediaPlayer { pub state: PlayerState pub sync: AvSynchronizer pub volume: F32 pub muted: Bool pub playlist: Playlist /* private fields */ }` — Bounded cross-platform media player state machine.
+- `pub fun MediaPlayer.New(clockSource: ClockSource) -> MediaPlayer`
+- `pub fun MediaPlayer.VideoQueueLen(self) -> I64`
+- `pub fun MediaPlayer.AudioQueueLen(self) -> I64`
+- `pub fun MediaPlayer.LastFramePtsUs(self) -> I64`
+- `pub fun MediaPlayer.Play(var self, wallUs: I64)`
+- `pub fun MediaPlayer.Pause(var self, wallUs: I64)`
+- `pub fun MediaPlayer.Stop(var self)`
+- `pub fun MediaPlayer.SetVolume(var self, v: F32)`
+- `pub fun MediaPlayer.SetMuted(var self, m: Bool)`
+- `pub fun MediaPlayer.SetSpeed(var self, speed: F64, wallUs: I64)`
+- `pub fun MediaPlayer.SeekTo[V](var self, targetPtsUs: I64, wallUs: I64, var codec: V)` — Keyframe-aligned seek: clears both jitter queues, flushes decoder, and resets clock.
+- `pub fun MediaPlayer.PushVideoPacket[V](var self, pkt: EncodedPacket, var codec: V) -> Result[Unit,MediaError]` — Decodes and enqueues a video packet into the bounded jitter queue.
+- `pub fun MediaPlayer.PushAudioChunk(var self, chunk: AudioChunk, wallUs: I64) -> Result[Unit,MediaError]` — Enqueues an audio chunk into the bounded audio queue and advances the audio master clock.
+- `pub fun MediaPlayer.PeekAudioChunk(self) -> Option[AudioChunk]` — Peeks at the oldest audio chunk in FIFO order without removing it.
+- `pub fun MediaPlayer.PopAudioChunk(var self) -> Option[AudioChunk]` — Pops the oldest audio chunk in FIFO order for downstream audio output consumption.
+- `pub fun MediaPlayer.TickVideo(var self, wallUs: I64) -> Option[VideoFrame]` — Advances video playback by evaluating head frames against the master clock.
+- `pub fun MediaPlayer.PlaybackHash64(self, wallUs: I64) -> U64` — Deterministic FNV-1a playback state hash for cross-platform parity verification.
+- `pub enum ClockSource { AudioMaster ExternalClock VideoMaster }` — Reference clock source driving A/V presentation timing.
+- `pub struct MasterClock { pub source: ClockSource pub speed: F64 pub paused: Bool /* private fields */ }` — Playback clock with clamped speed `[0.25, 4.0]`, pause/resume, and seek reset.
+- `pub fun MasterClock.New(source: ClockSource) -> MasterClock`
+- `pub fun MasterClock.CurrentPtsUs(self, wallUs: I64) -> I64`
+- `pub fun MasterClock.UpdateAudio(var self, audioPtsUs: I64, wallUs: I64)`
+- `pub fun MasterClock.SetSpeed(var self, newSpeed: F64, wallUs: I64)`
+- `pub fun MasterClock.Pause(var self, wallUs: I64)`
+- `pub fun MasterClock.Resume(var self, wallUs: I64)`
+- `pub fun MasterClock.SeekTo(var self, targetPtsUs: I64, wallUs: I64)`
+- `pub enum SyncAction { PresentNow WaitUs(I64) DropLateFrame DuplicateFrame }` — Decision emitted by `AvSynchronizer` for the head video frame.
+- `pub fun SyncAction.Eq(self, other: SyncAction) -> Bool`
+- `pub struct AvSynchronizer { pub clock: MasterClock pub syncThresholdUs: I64 pub maxDriftUs: I64 pub dropThresholdUs: I64 pub presentedFrames: I64 pub droppedFrames: I64 pub duplicatedFrames: I64 pub maxAbsDriftUs: I64 pub lastDriftUs: I64 }` — PTS-based A/V synchronizer maintaining drift within `<= maxDriftUs` (default 40 ms).
+- `pub fun AvSynchronizer.New(source: ClockSource) -> AvSynchronizer`
+- `pub fun AvSynchronizer.ResetStats(var self)`
+- `pub fun AvSynchronizer.EvaluateVideoFrame(var self, framePtsUs: I64, wallUs: I64) -> SyncAction` — Evaluates a video frame with presentation timestamp `framePtsUs` against `wallUs`.
+

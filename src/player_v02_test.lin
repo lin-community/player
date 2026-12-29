@@ -269,3 +269,149 @@ fun TestEndToEndPipelineSeekBackpressureSinkAndCodecRegistry(t: ^testing.Test) {
 		_ => t.Fail("CodecRegistry dispatch failed")
 	}
 }
+
+@Test
+fun TestAvClockSpeedNanPauseSeekAndDriftEdges(t: ^testing.Test) {
+	var sync = AvSynchronizer.New(.AudioMaster)
+	sync.clock.UpdateAudio(100000, 100000)
+
+	// NaN speed must never poison the clock; extreme speeds clamp cleanly to [0.25, 4.0].
+	let nan = 0.0 / 0.0
+	sync.clock.SetSpeed(nan, 120000)
+	t.Equal(sync.clock.speed, 1.0)
+	sync.clock.SetSpeed(0.01, 120000)
+	t.Equal(sync.clock.speed, 0.25)
+	sync.clock.SetSpeed(99.0, 120000)
+	t.Equal(sync.clock.speed, 4.0)
+	sync.clock.SetSpeed(1.0, 120000)
+
+	// Pause freezes clock regardless of wallUs progression; Resume continues smoothly.
+	sync.clock.Pause(150000)
+	let pausedPts = sync.clock.CurrentPtsUs(500000)
+	t.Equal(pausedPts, 150000)
+	sync.clock.Resume(500000)
+	t.Equal(sync.clock.CurrentPtsUs(525000), 175000)
+
+	// Negative seek target clamps to 0.
+	sync.clock.SeekTo(-5000, 600000)
+	t.Equal(sync.clock.CurrentPtsUs(600000), 0)
+
+	// Evaluate frame actions: WaitUs (early), PresentNow (within syncThreshold), DropLateFrame (> dropThreshold).
+	t.Assert(sync.EvaluateVideoFrame(0, 600000) == .PresentNow)
+	match sync.EvaluateVideoFrame(200000, 600000) {
+		.WaitUs(w) => t.Assert(w > 0)
+		_ => t.Fail("expected WaitUs for future frame")
+	}
+	sync.clock.SeekTo(500000, 600000)
+	t.Assert(sync.EvaluateVideoFrame(100000, 600000) == .DropLateFrame)
+	t.Assert(sync.droppedFrames >= 1)
+}
+
+@Test
+fun TestLrcMalformedMultiTimestampAndBinarySearchEdges(t: ^testing.Test) {
+	// Metadata tags, malformed timestamps, blank lines, and multi-timestamp lines.
+	let lrc = """
+		[ti:Song]
+		[ar:Lin]
+		[99:99.00]bad-sec
+		[xx:yy]bad
+		[00:05.00][00:01.25]Chorus
+		[00:03.500]Bridge
+
+		"""
+	let lines = match ParseLrc(lrc) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseLrc failed: " + e.ToString())
+			return
+		}
+	}
+	// Sorted order: 1.25s Chorus, 3.50s Bridge, 5.00s Chorus.
+	t.Equal(lines.Len(), 3)
+	t.Equal(lines[0].ptsUs, 1250000)
+	t.Equal(lines[0].text, "Chorus")
+	t.Equal(lines[1].ptsUs, 3500000)
+	t.Equal(lines[1].text, "Bridge")
+	t.Equal(lines[2].ptsUs, 5000000)
+
+	// Before first lyric returns -1; exact & between timestamps match floor entry.
+	t.Equal(LyricAtPtsUs(lines.AsSlice(), 500000), -1)
+	t.Equal(lines[LyricAtPtsUs(lines.AsSlice(), 1250000)].text, "Chorus")
+	t.Equal(lines[LyricAtPtsUs(lines.AsSlice(), 4000000)].text, "Bridge")
+	t.Equal(lines[LyricAtPtsUs(lines.AsSlice(), 9000000)].text, "Chorus")
+}
+
+@Test
+fun TestDspNanSafetyVolumeClampAndResamplerBounds(t: ^testing.Test) {
+	let nan32 = (0.0 / 0.0) as F32
+	let inf32 = (1.0 / 0.0) as F32
+
+	// MediaPlayer volume clamps NaN and out-of-range values safely.
+	var mp = MediaPlayer.New(.ExternalClock)
+	mp.SetVolume(nan32)
+	t.Equal(mp.volume, 0.0 as F32)
+	mp.SetVolume(5.0 as F32)
+	t.Equal(mp.volume, 1.0 as F32)
+	mp.SetVolume(-2.0 as F32)
+	t.Equal(mp.volume, 0.0 as F32)
+
+	// ComputeVuLevel ignores non-finite samples rather than returning NaN.
+	let dirty: List[F32] = [0.5 as F32, nan32, inf32, -0.5 as F32]
+	let vu = ComputeVuLevel(dirty.AsSlice())
+	t.Assert(vu.peak == 0.5 as F32)
+	t.Assert(vu.rms == vu.rms && vu.rms > 0.0 as F32)
+
+	// Resampler rejects invalid rates, channel counts, and undersized output buffers.
+	let src: List[F32] = [0.0 as F32, 0.5 as F32, 1.0 as F32, 0.5 as F32]
+	let tinyOut: List[F32] = [0.0 as F32]
+	t.Assert(ResampleLinearInto(src.AsSlice(), 4000, 48000, 2, tinyOut.AsSlice()).IsErr())
+	t.Assert(ResampleLinearInto(src.AsSlice(), 48000, 48000, 0, tinyOut.AsSlice()).IsErr())
+	t.Assert(ResampleLinearInto(src.AsSlice(), 48000, 48000, 2, tinyOut.AsSlice()).IsErr())
+}
+
+@Test
+fun TestPlaylistModesAndJitterQueueBounds(t: ^testing.Test) {
+	var pl = Playlist.New(42u64)
+	t.Assert(pl.Current().IsNone())
+	t.Assert(pl.Next().IsNone())
+	t.Assert(pl.Prev().IsNone())
+
+	pl.Add(PlaylistItem{ id: "1"; title: "A"; durationUs: 1000 })
+	pl.Add(PlaylistItem{ id: "2"; title: "B"; durationUs: 2000 })
+	pl.Add(PlaylistItem{ id: "3"; title: "C"; durationUs: 3000 })
+
+	// Sequential ends after last item.
+	pl.repeatMode = .Sequential
+	t.Equal((pl.Current() ?? PlaylistItem{ id: ""; title: ""; durationUs: 0 }).id, "1")
+	t.Assert(pl.Next().IsSome())
+	t.Assert(pl.Next().IsSome())
+	t.Assert(pl.Next().IsNone())
+
+	// RepeatAll wraps around; RepeatOne stays put; Shuffle advances deterministically.
+	pl.repeatMode = .RepeatAll
+	t.Equal((pl.Next() ?? PlaylistItem{ id: ""; title: ""; durationUs: 0 }).id, "1")
+	pl.repeatMode = .RepeatOne
+	t.Equal((pl.Next() ?? PlaylistItem{ id: ""; title: ""; durationUs: 0 }).id, "1")
+	pl.repeatMode = .Shuffle
+	let shuffled = pl.Next()
+	t.Assert(shuffled.IsSome())
+	t.Assert((shuffled ?? PlaylistItem{ id: "1"; title: ""; durationUs: 0 }).id != "1")
+
+	// Audio jitter queue enforces MAX_AUDIO_QUEUE cap.
+	var mp = MediaPlayer.New(.AudioMaster)
+	let chunk = AudioChunk{
+		sampleRate: 48000
+		channels: 2
+		ptsUs: 0
+		samples: [0.0 as F32, 0.0 as F32]
+	}
+	var k: I64 = 0
+	for k < MAX_AUDIO_QUEUE {
+		t.Assert(mp.PushAudioChunk(chunk, k * 1000).IsOk())
+		k += 1
+	}
+	match mp.PushAudioChunk(chunk, 999999) {
+		.Ok(_) => t.Fail("expected audio QueueFull")
+		.Err(e) => t.Assert(e.kind == .QueueFull)
+	}
+}
