@@ -1,4 +1,4 @@
-//! Structured error types for `media-player`.
+//! Structured error types for `player`.
 
 pub enum MediaErrorKind {
 	InvalidDimensions

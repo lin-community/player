@@ -58,7 +58,7 @@ pub fun I16ToF32Normalized(samples: Slice[I16], out: List[F32]) {
 /// Downmixes interleaved stereo (`2ch`) `F32` PCM into mono (`1ch`) with safe clamping.
 pub fun MixStereoToMonoF32(samples: Slice[F32], out: List[F32]) -> Unit ! MediaError {
 	if samples.Len() % 2 != 0 {
-		return .Err(NewError(.InvalidAudioFormat, "media-player: stereo PCM sample count must be even"))
+		return .Err(NewError(.InvalidAudioFormat, "player: stereo PCM sample count must be even"))
 	}
 	out.Clear()
 	let frames = samples.Len() / 2
@@ -96,10 +96,10 @@ pub fun ConvertChannelsF32(
 	out: List[F32],
 ) -> Unit ! MediaError {
 	if srcChannels < 1 || srcChannels > 2 || dstChannels < 1 || dstChannels > 2 {
-		return .Err(NewError(.InvalidAudioFormat, "media-player: only mono/stereo PCM conversion is supported"))
+		return .Err(NewError(.InvalidAudioFormat, "player: only mono/stereo PCM conversion is supported"))
 	}
 	if samples.Len() % srcChannels != 0 {
-		return .Err(NewError(.InvalidAudioFormat, "media-player: PCM sample count not aligned to srcChannels"))
+		return .Err(NewError(.InvalidAudioFormat, "player: PCM sample count not aligned to srcChannels"))
 	}
 	if srcChannels == dstChannels {
 		out.Clear()

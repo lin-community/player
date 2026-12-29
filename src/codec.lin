@@ -63,7 +63,7 @@ pub struct AudioChunk {
 /// Validates packet byte length against `MAX_PACKET_BYTES`.
 pub fun ValidatePacket(pkt: EncodedPacket) -> Unit ! MediaError {
 	if pkt.data.Len() > MAX_PACKET_BYTES {
-		return .Err(NewError(.PacketTooLarge, "media-player: encoded packet exceeds 16 MiB"))
+		return .Err(NewError(.PacketTooLarge, "player: encoded packet exceeds 16 MiB"))
 	}
 	.Ok(.())
 }
@@ -71,10 +71,10 @@ pub fun ValidatePacket(pkt: EncodedPacket) -> Unit ! MediaError {
 /// Validates video dimensions against `MAX_FRAME_DIM` and `MAX_FRAME_PIXELS` without overflow.
 pub fun ValidateFrameDims(width: I64, height: I64) -> Unit ! MediaError {
 	if width <= 0 || height <= 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM {
-		return .Err(NewError(.InvalidDimensions, "media-player: video frame dimensions out of bounds"))
+		return .Err(NewError(.InvalidDimensions, "player: video frame dimensions out of bounds"))
 	}
 	if MAX_FRAME_PIXELS / width < height {
-		return .Err(NewError(.InvalidDimensions, "media-player: video frame pixel count exceeds limit"))
+		return .Err(NewError(.InvalidDimensions, "player: video frame pixel count exceeds limit"))
 	}
 	.Ok(.())
 }
@@ -83,13 +83,13 @@ pub fun ValidateFrameDims(width: I64, height: I64) -> Unit ! MediaError {
 pub fun ValidateAudioChunk(chunk: AudioChunk) -> Unit ! MediaError {
 	if chunk.sampleRate < MIN_SAMPLE_RATE || chunk.sampleRate > MAX_SAMPLE_RATE ||
 			chunk.channels < MIN_CHANNELS || chunk.channels > MAX_CHANNELS {
-		return .Err(NewError(.InvalidAudioFormat, "media-player: audio sample rate or channel count out of bounds"))
+		return .Err(NewError(.InvalidAudioFormat, "player: audio sample rate or channel count out of bounds"))
 	}
 	if chunk.samples.Len() > MAX_AUDIO_SAMPLES {
-		return .Err(NewError(.InvalidAudioFormat, "media-player: audio sample count exceeds limit"))
+		return .Err(NewError(.InvalidAudioFormat, "player: audio sample count exceeds limit"))
 	}
 	if chunk.samples.Len() % chunk.channels != 0 {
-		return .Err(NewError(.InvalidAudioFormat, "media-player: interleaved sample count not divisible by channels"))
+		return .Err(NewError(.InvalidAudioFormat, "player: interleaved sample count not divisible by channels"))
 	}
 	.Ok(.())
 }
@@ -207,17 +207,17 @@ pub fun Yuv420ToRgba8888Into(
 ) -> Unit ! MediaError {
 	try ValidateFrameDims(width, height)
 	if width % 2 != 0 || height % 2 != 0 {
-		return .Err(NewError(.InvalidDimensions, "media-player: YUV420p dimensions must be even"))
+		return .Err(NewError(.InvalidDimensions, "player: YUV420p dimensions must be even"))
 	}
 	let lumaLen = width * height
 	let cw = width / 2
 	let ch = height / 2
 	let chromaLen = cw * ch
 	if yPlane.Len() < lumaLen || uPlane.Len() < chromaLen || vPlane.Len() < chromaLen {
-		return .Err(NewError(.BufferTooSmall, "media-player: truncated YUV420p plane"))
+		return .Err(NewError(.BufferTooSmall, "player: truncated YUV420p plane"))
 	}
 	if rgbaOut.Len() < lumaLen * 4 {
-		return .Err(NewError(.BufferTooSmall, "media-player: RGBA output buffer too small"))
+		return .Err(NewError(.BufferTooSmall, "player: RGBA output buffer too small"))
 	}
 
 	// Fixed-point 8-bit shifted coefficients (limited-range Y' 16..235, U/V 16..240).

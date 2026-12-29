@@ -171,7 +171,7 @@ pub fun ResampleLinearInto(
 ) -> I64 ! MediaError {
 	if srcRate < MIN_SAMPLE_RATE || srcRate > MAX_SAMPLE_RATE || dstRate < MIN_SAMPLE_RATE ||
 			dstRate > MAX_SAMPLE_RATE || channels < MIN_CHANNELS || channels > MAX_CHANNELS {
-		return .Err(NewError(.InvalidAudioFormat, "media-player: invalid resampler parameters"))
+		return .Err(NewError(.InvalidAudioFormat, "player: invalid resampler parameters"))
 	}
 	if src.Len() == 0 || src.Len() % channels != 0 {
 		return .Ok(0)
@@ -184,7 +184,7 @@ pub fun ResampleLinearInto(
 		estFrames
 	}
 	if dstOut.Len() < dstFrames * channels {
-		return .Err(NewError(.BufferTooSmall, "media-player: resample output buffer too small"))
+		return .Err(NewError(.BufferTooSmall, "player: resample output buffer too small"))
 	}
 	let ratio = srcRate as F64 / dstRate as F64
 	var df: I64 = 0
@@ -302,7 +302,7 @@ fun ParseLrcTimestampUs(bytes: Slice[U8], start: I64, end: I64) -> I64 {
 pub fun ParseLrc(src: String) -> List[LrcLine] ! MediaError {
 	let bytes = src.Bytes()
 	if bytes.Len() > MAX_LRC_BYTES {
-		return .Err(NewError(.InputTooLarge, "media-player: LRC input exceeds 1 MiB"))
+		return .Err(NewError(.InputTooLarge, "player: LRC input exceeds 1 MiB"))
 	}
 	let out = List[LrcLine].WithCapacity(64)
 	let n = bytes.Len()

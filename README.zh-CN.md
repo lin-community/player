@@ -1,4 +1,4 @@
-# media-player
+# player
 
 [English](README.md) | 简体中文
 
@@ -12,7 +12,7 @@
 
 ```toml
 [dependencies]
-"lin-community/media-player" = "0.1.0"
+"lin-community/player" = "0.1.0"
 ```
 
 ## 核心能力

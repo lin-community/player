@@ -1,4 +1,4 @@
-# media-player
+# player
 
 English | [简体中文](README.zh-CN.md)
 
@@ -12,7 +12,7 @@ Pure-Lin zero-dependency cross-platform media player core with the cross-layer *
 
 ```toml
 [dependencies]
-"lin-community/media-player" = "0.1.0"
+"lin-community/player" = "0.1.0"
 ```
 
 ## Features

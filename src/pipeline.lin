@@ -40,10 +40,10 @@ pub struct DemuxedPacket {
 pub fun ValidateDemuxedPacket(dp: DemuxedPacket) -> Unit ! MediaError {
 	try ValidatePacket(dp.packet)
 	if dp.packet.ptsUs < 0 || dp.packet.dtsUs < 0 || dp.packet.dtsUs > dp.packet.ptsUs {
-		return .Err(NewError(.InvalidTimestamp, "media-player: invalid packet PTS/DTS timestamps"))
+		return .Err(NewError(.InvalidTimestamp, "player: invalid packet PTS/DTS timestamps"))
 	}
 	if dp.codecName.Len() == 0 {
-		return .Err(NewError(.CodecNotFound, "media-player: demuxed packet missing codecName"))
+		return .Err(NewError(.CodecNotFound, "player: demuxed packet missing codecName"))
 	}
 	.Ok(.())
 }
@@ -83,7 +83,7 @@ def MemoryStreamSource: StreamSource {
 
 	pub fun ReadAt(var self, offset: I64, maxBytes: I64) -> List[U8] ! MediaError {
 		if offset < 0 || maxBytes < 0 {
-			return .Err(NewError(.SourceError, "media-player: negative stream offset or read length"))
+			return .Err(NewError(.SourceError, "player: negative stream offset or read length"))
 		}
 		if offset >= self.data.Len() || maxBytes == 0 {
 			return .Ok([])
@@ -140,7 +140,7 @@ def MemoryDemuxer: Demuxer {
 
 	pub fun Seek(var self, targetPtsUs: I64) -> Bool ! MediaError {
 		if targetPtsUs < 0 {
-			return .Err(NewError(.InvalidTimestamp, "media-player: negative seek target PTS"))
+			return .Err(NewError(.InvalidTimestamp, "player: negative seek target PTS"))
 		}
 		// Prefer the latest video keyframe at or before targetPtsUs; otherwise rewind to first packet >= targetPtsUs.
 		var chosen: I64 = -1
@@ -211,7 +211,7 @@ def HeadlessAudioSink {
 	pub fun New(sampleRate: I64, channels: I64, capacityFrames: I64) -> HeadlessAudioSink ! MediaError {
 		if sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE ||
 				channels < MIN_CHANNELS || channels > MAX_CHANNELS || capacityFrames <= 0 {
-			return .Err(NewError(.InvalidAudioFormat, "media-player: invalid audio sink configuration"))
+			return .Err(NewError(.InvalidAudioFormat, "player: invalid audio sink configuration"))
 		}
 		.Ok(HeadlessAudioSink{
 			sampleRate: sampleRate
@@ -259,12 +259,12 @@ def HeadlessAudioSink: AudioOutputSink {
 	pub fun WriteChunk(var self, chunk: AudioChunk) -> I64 ! MediaError {
 		try ValidateAudioChunk(chunk)
 		if chunk.sampleRate != self.sampleRate || chunk.channels != self.channels {
-			return .Err(NewError(.InvalidAudioFormat, "media-player: audio chunk format mismatches sink"))
+			return .Err(NewError(.InvalidAudioFormat, "player: audio chunk format mismatches sink"))
 		}
 		let incomingFrames = chunk.samples.Len() / self.channels
 		let curFrames = self.BufferedFrames()
 		if incomingFrames > self.capacityFrames - curFrames {
-			return .Err(NewError(.Backpressure, "media-player: audio sink buffer full"))
+			return .Err(NewError(.Backpressure, "player: audio sink buffer full"))
 		}
 		var i: I64 = 0
 		for i < chunk.samples.Len() {
@@ -334,7 +334,7 @@ def MockAudioCodec {
 		if sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE ||
 				channels < MIN_CHANNELS || channels > MAX_CHANNELS || framesPerPacket <= 0 ||
 				framesPerPacket * channels > MAX_AUDIO_SAMPLES {
-			return .Err(NewError(.InvalidAudioFormat, "media-player: invalid MockAudioCodec config"))
+			return .Err(NewError(.InvalidAudioFormat, "player: invalid MockAudioCodec config"))
 		}
 		.Ok(MockAudioCodec{
 			sampleRate: sampleRate
@@ -410,10 +410,10 @@ def CodecRegistry {
 	) -> Unit ! MediaError {
 		let key = name.Trim().ToAsciiLower()
 		if key.Len() == 0 {
-			return .Err(NewError(.CodecNotFound, "media-player: empty video codec name"))
+			return .Err(NewError(.CodecNotFound, "player: empty video codec name"))
 		}
 		if self.videoDecoders.Has(key) {
-			return .Err(NewError(.DecodeError, "media-player: video codec already registered: " + key))
+			return .Err(NewError(.DecodeError, "player: video codec already registered: " + key))
 		}
 		self.videoDecoders.Set(key, decodeFn)
 		self.descriptors.Set("v:" + key, CodecDescriptor{ name: key; isVideo: true; description: description })
@@ -429,10 +429,10 @@ def CodecRegistry {
 	) -> Unit ! MediaError {
 		let key = name.Trim().ToAsciiLower()
 		if key.Len() == 0 {
-			return .Err(NewError(.CodecNotFound, "media-player: empty audio codec name"))
+			return .Err(NewError(.CodecNotFound, "player: empty audio codec name"))
 		}
 		if self.audioDecoders.Has(key) {
-			return .Err(NewError(.DecodeError, "media-player: audio codec already registered: " + key))
+			return .Err(NewError(.DecodeError, "player: audio codec already registered: " + key))
 		}
 		self.audioDecoders.Set(key, decodeFn)
 		self.descriptors.Set("a:" + key, CodecDescriptor{ name: key; isVideo: false; description: description })
@@ -452,7 +452,7 @@ def CodecRegistry {
 		let key = name.Trim().ToAsciiLower()
 		match self.videoDecoders.Get(key) {
 			.Some(fn) => fn(pkt)
-			.None => .Err(NewError(.CodecNotFound, "media-player: unknown video codec: " + name))
+			.None => .Err(NewError(.CodecNotFound, "player: unknown video codec: " + name))
 		}
 	}
 
@@ -461,7 +461,7 @@ def CodecRegistry {
 		let key = name.Trim().ToAsciiLower()
 		match self.audioDecoders.Get(key) {
 			.Some(fn) => fn(pkt)
-			.None => .Err(NewError(.CodecNotFound, "media-player: unknown audio codec: " + name))
+			.None => .Err(NewError(.CodecNotFound, "player: unknown audio codec: " + name))
 		}
 	}
 }
@@ -545,7 +545,7 @@ def PlaybackPipeline {
 				if self.player.VideoQueueLen() >= MAX_VIDEO_QUEUE {
 					self.pendingPacket = .Some(dp)
 					self.backpressureCount += 1
-					return .Err(NewError(.QueueFull, "media-player: video queue full (backpressure)"))
+					return .Err(NewError(.QueueFull, "player: video queue full (backpressure)"))
 				}
 				try self.player.PushVideoPacket(dp.packet, var vcodec)
 				self.pendingPacket = .None
@@ -556,7 +556,7 @@ def PlaybackPipeline {
 				if self.player.AudioQueueLen() >= MAX_AUDIO_QUEUE {
 					self.pendingPacket = .Some(dp)
 					self.backpressureCount += 1
-					return .Err(NewError(.QueueFull, "media-player: audio queue full (backpressure)"))
+					return .Err(NewError(.QueueFull, "player: audio queue full (backpressure)"))
 				}
 				if let .Some(chunk) = try acodec.DecodeChunk(dp.packet) {
 					try self.player.PushAudioChunk(chunk, wallUs)
@@ -582,12 +582,12 @@ def PlaybackPipeline {
 				.Some(chunk) => {
 					try ValidateAudioChunk(chunk)
 					if chunk.sampleRate != sink.SampleRate() || chunk.channels != sink.Channels() {
-						return .Err(NewError(.InvalidAudioFormat, "media-player: audio chunk format mismatches sink"))
+						return .Err(NewError(.InvalidAudioFormat, "player: audio chunk format mismatches sink"))
 					}
 					let incomingFrames = chunk.samples.Len() / sink.Channels()
 					if incomingFrames > sink.CapacityFrames() - sink.BufferedFrames() {
 						self.backpressureCount += 1
-						return .Err(NewError(.Backpressure, "media-player: audio sink capacity reached"))
+						return .Err(NewError(.Backpressure, "player: audio sink capacity reached"))
 					}
 					let popped = self.player.PopAudioChunk()
 					if let .Some(c) = popped {

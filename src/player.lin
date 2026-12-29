@@ -250,7 +250,7 @@ def MediaPlayer {
 	/// Decodes and enqueues a video packet into the bounded jitter queue.
 	pub fun PushVideoPacket[V](var self, pkt: EncodedPacket, var codec: V) -> Unit ! MediaError where V: VideoCodec {
 		if self.videoQueue.Len() >= MAX_VIDEO_QUEUE {
-			return .Err(NewError(.QueueFull, "media-player: video jitter queue full"))
+			return .Err(NewError(.QueueFull, "player: video jitter queue full"))
 		}
 		if let .Some(frame) = try codec.DecodeFrame(pkt) {
 			self.videoQueue.Push(frame)
@@ -262,7 +262,7 @@ def MediaPlayer {
 	pub fun PushAudioChunk(var self, chunk: AudioChunk, wallUs: I64) -> Unit ! MediaError {
 		try ValidateAudioChunk(chunk)
 		if self.audioQueue.Len() >= MAX_AUDIO_QUEUE {
-			return .Err(NewError(.QueueFull, "media-player: audio jitter queue full"))
+			return .Err(NewError(.QueueFull, "player: audio jitter queue full"))
 		}
 		self.audioQueue.Push(chunk)
 		self.sync.clock.UpdateAudio(chunk.ptsUs, wallUs)
