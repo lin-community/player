@@ -1,6 +1,19 @@
 # media-player
 
-Pure-Lin zero-dependency cross-platform media player core with the cross-layer **`VideoCodec` / `AudioCodec` DIP traits** (`Spec 84 §2.3 #2`), audio master-clock A/V synchronizer (`<= 40 ms` drift target), fixed-point `YUV420p -> RGBA8888` conversion, 3-band Biquad EQ, VU meter, and LRC lyric sync. 100% pure safe Lin (zero `unsafe`, zero FFI, zero L4 `hwcodec` imports).
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin zero-dependency cross-platform media player core with the cross-layer **`VideoCodec` / `AudioCodec` DIP traits**, audio master-clock A/V synchronizer (`<= 40 ms` drift target), fixed-point `YUV420p -> RGBA8888` conversion, 3-band Biquad EQ, VU meter, and LRC lyric sync. 100% pure safe Lin (zero `unsafe`, zero FFI, zero L4 `hwcodec` imports).
+
+## Requirements
+
+- Lin `>= 0.22.0`
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/media-player" = "0.1.0"
+```
 
 ## Features
 
@@ -20,8 +33,8 @@ Pure-Lin zero-dependency cross-platform media player core with the cross-layer *
   - Bounded jitter queues (`MAX_VIDEO_QUEUE = 64`, `MAX_AUDIO_QUEUE = 128`), keyframe-aligned `SeekTo` flushing both queues and calling `codec.Flush()`, `PeekAudioChunk` / `PopAudioChunk`, `Playlist` (Sequential / RepeatOne / RepeatAll / deterministic Shuffle), and FNV-1a `PlaybackHash64()`.
 - **Streaming Pipeline, PCM Safety & Dynamic Registry (`src/pipeline.lin`, `src/pcm.lin`)**:
   - `trait StreamSource` (`MemoryStreamSource`), `trait Demuxer` (`MemoryDemuxer`), `trait AudioOutputSink` (`HeadlessAudioSink` with pause/drain/underrun tracking), and `MockAudioCodec`.
-  - `CodecRegistry`: dynamic video/audio decoder registration and lookup (rejects empty/duplicate/unknown names).
-  - `PlaybackPipeline`: bounded `Demux -> Decode -> Sync -> AudioOutputSink` loop with strict timestamp validation (`ptsUs >= 0`, `dtsUs >= 0`, `dtsUs <= ptsUs`), zero-drop queue/sink backpressure, EOS transition, and atomic `SeekAndFlush`.
+  - `CodecRegistry`: dynamic video/audio decoder registration and lookup with namespaced (`v:` / `a:`) descriptors (rejects empty/duplicate/unknown names).
+  - `PlaybackPipeline`: bounded `Demux -> Decode -> Sync -> AudioOutputSink` loop with strict timestamp validation (`ptsUs >= 0`, `dtsUs >= 0`, `dtsUs <= ptsUs`), zero-drop queue/sink backpressure (including pre-pop audio format validation in `PumpAudioToSink`), EOS transition, and atomic `SeekAndFlush`.
   - Safe PCM converters: `ClampUnitF32`, `F32ToI16Saturating` (`NaN`/`±Inf`/over-range clamping), `I16ToF32Normalized`, `MixStereoToMonoF32`, `UpmixMonoToStereoF32`, and `ConvertChannelsF32`.
 
 ## Benchmarks
