@@ -1,11 +1,14 @@
 //! Zero-allocation audio DSP pipeline (gain/balance/soft-clip, 3-band Biquad EQ,
 //! linear resampler, RMS/Peak VU meter) and LRC lyric parser with binary-search lookup.
 
+import core.bits
 import core.math
+import core.simd
 
 pub const MAX_LRC_BYTES: I64 = 1048576 // 1 MiB
 pub const MAX_LRC_LINES: I64 = 8192
 
+@NoGC
 @Inline
 fun ClampF32(v: F32, lo: F32, hi: F32) -> F32 {
 	if v != v {
@@ -20,51 +23,53 @@ fun ClampF32(v: F32, lo: F32, hi: F32) -> F32 {
 	}
 }
 
+@NoGC
 @Inline
 fun SoftClip(x: F32) -> F32 {
 	// Fast smooth soft clipper: identity-like inside [-0.8, 0.8], asymptotes inside [-1.0, 1.0].
+	if x >= -1.0f32 && x <= 1.0f32 {
+		return x * (1.5f32 - 0.5f32 * x * x)
+	}
 	if x != x {
-		return 0.0 as F32
+		0.0f32
+	} else if x > 1.0f32 {
+		1.0f32
+	} else {
+		-1.0f32
 	}
-	if x > 1.0 as F32 {
-		return 1.0 as F32
-	}
-	if x < -1.0 as F32 {
-		return -1.0 as F32
-	}
-	x * (1.5 as F32 - 0.5 as F32 * x * x)
 }
 
 /// Applies gain, stereo balance (`-1.0` left .. `+1.0` right), mute, and soft clipping in-place.
 /// Zero heap allocations.
+@NoGC
 pub fun ApplyGainBalanceInPlace(samples: Slice[F32], channels: I64, gain: F32, balance: F32, muted: Bool) {
 	let n = samples.Len()
 	if n == 0 || channels <= 0 {
 		return
 	}
-	if muted || gain <= 0.0 as F32 {
+	if muted || gain <= 0.0f32 {
 		var i: I64 = 0
 		for i < n {
-			samples[i] = 0.0 as F32
+			samples[i] = 0.0f32
 			i += 1
 		}
 		return
 	}
-	let g = if gain > 4.0 as F32 { 4.0 as F32 } else { gain }
-	let bal = ClampF32(balance, -1.0 as F32, 1.0 as F32)
-	let gL = g * (if bal > 0.0 as F32 {
-		1.0 as F32 - bal
-	} else {
-		1.0 as F32
-	})
-	let gR = g * (if bal < 0.0 as F32 {
-		1.0 as F32 + bal
-	} else {
-		1.0 as F32
-	})
+	let g = if gain > 4.0f32 { 4.0f32 } else { gain }
+	let bal = ClampF32(balance, -1.0f32, 1.0f32)
+	let gL = g * (if bal > 0.0f32 { 1.0f32 - bal } else { 1.0f32 })
+	let gR = g * (if bal < 0.0f32 { 1.0f32 + bal } else { 1.0f32 })
 
 	if channels == 2 {
 		var i: I64 = 0
+		let n4 = n & ~3
+		for i < n4 {
+			samples[i] = SoftClip(samples[i] * gL)
+			samples[i + 1] = SoftClip(samples[i + 1] * gR)
+			samples[i + 2] = SoftClip(samples[i + 2] * gL)
+			samples[i + 3] = SoftClip(samples[i + 3] * gR)
+			i += 4
+		}
 		for n - i >= 2 {
 			samples[i] = SoftClip(samples[i] * gL)
 			samples[i + 1] = SoftClip(samples[i + 1] * gR)
@@ -128,6 +133,52 @@ def BiquadFilter {
 		}
 	}
 
+	@NoGC
+	fun ProcessSliceInPlace(var self, samples: Slice[F32]) {
+		let n = samples.Len()
+		let b0 = self.b0
+		let b1 = self.b1
+		let b2 = self.b2
+		let a1 = self.a1
+		let a2 = self.a2
+		var z1 = self.z1
+		var z2 = self.z2
+		var i: I64 = 0
+		for i < n {
+			let x = samples[i] as F64
+			let y = b0 * x + z1
+			z1 = b1 * x - a1 * y + z2
+			z2 = b2 * x - a2 * y
+			samples[i] = y as F32
+			i += 1
+		}
+		self.z1 = z1
+		self.z2 = z2
+	}
+
+	@NoGC
+	fun ProcessSliceSoftClipInPlace(var self, samples: Slice[F32]) {
+		let n = samples.Len()
+		let b0 = self.b0
+		let b1 = self.b1
+		let b2 = self.b2
+		let a1 = self.a1
+		let a2 = self.a2
+		var z1 = self.z1
+		var z2 = self.z2
+		var i: I64 = 0
+		for i < n {
+			let x = samples[i] as F64
+			let y = b0 * x + z1
+			z1 = b1 * x - a1 * y + z2
+			z2 = b2 * x - a2 * y
+			samples[i] = SoftClip(y as F32)
+			i += 1
+		}
+		self.z1 = z1
+		self.z2 = z2
+	}
+
 	pub fun ProcessSample(var self, x: F64) -> F64 {
 		let y = self.b0 * x + self.z1
 		self.z1 = self.b1 * x - self.a1 * y + self.z2
@@ -153,17 +204,14 @@ def ThreeBandEq {
 		}
 	}
 
+	@NoGC
 	pub fun ProcessInPlace(var self, samples: Slice[F32]) {
-		let n = samples.Len()
-		var i: I64 = 0
-		for i < n {
-			var x = samples[i] as F64
-			x = self.bass.ProcessSample(x)
-			x = self.mid.ProcessSample(x)
-			x = self.treble.ProcessSample(x)
-			samples[i] = SoftClip(x as F32)
-			i += 1
+		if samples.Len() == 0 {
+			return
 		}
+		self.bass.ProcessSliceInPlace(samples)
+		self.mid.ProcessSliceInPlace(samples)
+		self.treble.ProcessSliceSoftClipInPlace(samples)
 	}
 }
 
@@ -254,12 +302,14 @@ pub struct LrcLine {
 	pub text: String
 }
 
+@NoGC
+@Inline
 fun ParseTwoDigits(bytes: Slice[U8], pos: I64) -> I64 {
 	if bytes.Len() - pos < 2 {
 		return -1
 	}
-	let d0 = bytes[pos] as I64 - '0' as I64
-	let d1 = bytes[pos + 1] as I64 - '0' as I64
+	let d0 = bytes[pos] as I64 - 48
+	let d1 = bytes[pos + 1] as I64 - 48
 	if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 {
 		return -1
 	}
@@ -268,13 +318,14 @@ fun ParseTwoDigits(bytes: Slice[U8], pos: I64) -> I64 {
 
 /// Parses an LRC timestamp body (`mm:ss`, `mm:ss.xx`, or `mm:ss.xxx`) to microseconds.
 /// Returns `-1` for metadata tags (`ar:...`, `ti:...`) or malformed timestamps.
+@NoGC
 fun ParseLrcTimestampUs(bytes: Slice[U8], start: I64, end: I64) -> I64 {
 	let len = end - start
 	if len < 5 {
 		return -1
 	}
 	let mm = ParseTwoDigits(bytes, start)
-	if mm < 0 || bytes[start + 2] != ':' as U8 {
+	if mm < 0 || bytes[start + 2] != b':' {
 		return -1
 	}
 	let ss = ParseTwoDigits(bytes, start + 3)
@@ -284,7 +335,7 @@ fun ParseLrcTimestampUs(bytes: Slice[U8], start: I64, end: I64) -> I64 {
 	var fracUs: I64 = 0
 	if len == 5 {
 		fracUs = 0
-	} else if bytes[start + 5] == '.' as U8 || bytes[start + 5] == ':' as U8 {
+	} else if bytes[start + 5] == b'.' || bytes[start + 5] == b':' {
 		if len == 8 {
 			let cs = ParseTwoDigits(bytes, start + 6)
 			if cs < 0 {
@@ -292,9 +343,9 @@ fun ParseLrcTimestampUs(bytes: Slice[U8], start: I64, end: I64) -> I64 {
 			}
 			fracUs = cs * 10000
 		} else if len == 9 {
-			let d0 = bytes[start + 6] as I64 - '0' as I64
-			let d1 = bytes[start + 7] as I64 - '0' as I64
-			let d2 = bytes[start + 8] as I64 - '0' as I64
+			let d0 = bytes[start + 6] as I64 - 48
+			let d1 = bytes[start + 7] as I64 - 48
+			let d2 = bytes[start + 8] as I64 - 48
 			if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 {
 				return -1
 			}
@@ -308,27 +359,53 @@ fun ParseLrcTimestampUs(bytes: Slice[U8], start: I64, end: I64) -> I64 {
 	(mm * 60 + ss) * 1000000 + fracUs
 }
 
+@NoGC
+fun FindLrcLineEnd(bytes: Slice[U8], start: I64, n: I64) -> I64 {
+	let vLf = simd.U8x16.Splat(10u8)
+	let vCr = simd.U8x16.Splat(13u8)
+	var i = start
+	for i + 16 <= n {
+		let chunk = simd.U8x16.LoadSlice(bytes, i)
+		let m = chunk.EqMask(vLf) | chunk.EqMask(vCr)
+		if m != 0u32 {
+			return i + bits.TrailingZeros32(m) as I64
+		}
+		i += 16
+	}
+	for i < n {
+		let b = bytes[i]
+		if b == 10u8 || b == 13u8 {
+			return i
+		}
+		i += 1
+	}
+	n
+}
+
 /// Parses standard `[mm:ss.xx]` LRC lyrics into timestamp-sorted `LrcLine` records.
 /// Enforces `MAX_LRC_BYTES` and `MAX_LRC_LINES` limits; ignores malformed/metadata lines.
 pub fun ParseLrc(src: String) -> List[LrcLine] ! MediaError {
 	let bytes = src.Bytes()
-	if bytes.Len() > MAX_LRC_BYTES {
+	let n = bytes.Len()
+	if n > MAX_LRC_BYTES {
 		return .Err(NewError(.InputTooLarge, "player: LRC input exceeds 1 MiB"))
 	}
-	let out = List[LrcLine].WithCapacity(64)
-	let n = bytes.Len()
+	var estCap = (n >> 5) + 8
+	if estCap > MAX_LRC_LINES {
+		estCap = MAX_LRC_LINES
+	}
+	let out = List[LrcLine].WithCapacity(estCap)
 	var lineStart: I64 = 0
 	var tsBuf: Array[I64, 16] = Array.Zero()
+	var prevPts: I64 = -1
+	var sorted = true
 	for lineStart < n && out.Len() < MAX_LRC_LINES {
-		var lineEnd = lineStart
-		for lineEnd < n && bytes[lineEnd] != 10u8 && bytes[lineEnd] != 13u8 {
-			lineEnd += 1
-		}
+		let lineEnd = FindLrcLineEnd(bytes, lineStart, n)
 		var pos = lineStart
 		var tsCount: I64 = 0
-		for pos < lineEnd && bytes[pos] == '[' as U8 && tsCount < 16 {
+		for pos < lineEnd && bytes[pos] == b'[' && tsCount < 16 {
 			var close = pos + 1
-			for close < lineEnd && bytes[close] != ']' as U8 {
+			for close < lineEnd && bytes[close] != b']' {
 				close += 1
 			}
 			if close >= lineEnd {
@@ -346,7 +423,12 @@ pub fun ParseLrc(src: String) -> List[LrcLine] ! MediaError {
 			let text = src.Slice(pos, lineEnd)
 			var ti: I64 = 0
 			for ti < tsCount && out.Len() < MAX_LRC_LINES {
-				out.Push(LrcLine{ ptsUs: tsBuf[ti]; text: text })
+				let ts = tsBuf[ti]
+				if ts < prevPts {
+					sorted = false
+				}
+				prevPts = ts
+				out.Push(LrcLine{ ptsUs: ts; text: text })
 				ti += 1
 			}
 		}
@@ -356,17 +438,19 @@ pub fun ParseLrc(src: String) -> List[LrcLine] ! MediaError {
 		}
 	}
 
-	// Insertion sort ascending by `ptsUs` (stable).
-	var i: I64 = 1
-	for i < out.Len() {
-		let key = out[i]
-		var j = i - 1
-		for j >= 0 && out[j].ptsUs > key.ptsUs {
-			out[j + 1] = out[j]
-			j -= 1
+	if !sorted {
+		// Insertion sort ascending by `ptsUs` (stable).
+		var i: I64 = 1
+		for i < out.Len() {
+			let key = out[i]
+			var j = i - 1
+			for j >= 0 && out[j].ptsUs > key.ptsUs {
+				out[j + 1] = out[j]
+				j -= 1
+			}
+			out[j + 1] = key
+			i += 1
 		}
-		out[j + 1] = key
-		i += 1
 	}
 	.Ok(out)
 }

@@ -44,34 +44,29 @@ def MasterClock {
 		}
 	}
 
+	@NoGC
+	@Inline
 	pub fun CurrentPtsUs(self, wallUs: I64) -> I64 {
-		match self.source {
-			.AudioMaster => {
-				if self.hasAudio {
-					if self.paused {
-						return self.lastAudioPtsUs
-					}
-					let delta = if wallUs > self.baseWallUs {
-						wallUs - self.baseWallUs
-					} else {
-						0
-					}
-					return self.lastAudioPtsUs + (delta as F64 * self.speed) as I64
-				}
+		let base: I64 = match self.source {
+			.AudioMaster => if self.hasAudio {
+				self.lastAudioPtsUs
+			} else {
+				self.baseMediaUs
 			}
-			_ => {}
+			_ => self.baseMediaUs
 		}
-		if self.paused {
-			return self.baseMediaUs
+		if self.paused || wallUs <= self.baseWallUs {
+			return base
 		}
-		let delta = if wallUs > self.baseWallUs {
-			wallUs - self.baseWallUs
-		} else {
-			0
+		let delta = wallUs - self.baseWallUs
+		if self.speed == 1.0 {
+			return base + delta
 		}
-		self.baseMediaUs + (delta as F64 * self.speed) as I64
+		base + (delta as F64 * self.speed) as I64
 	}
 
+	@NoGC
+	@Inline
 	pub fun UpdateAudio(var self, audioPtsUs: I64, wallUs: I64) {
 		self.lastAudioPtsUs = audioPtsUs
 		self.baseMediaUs = audioPtsUs
@@ -187,14 +182,14 @@ def AvSynchronizer {
 
 	/// Evaluates a video frame with presentation timestamp `framePtsUs` against `wallUs`.
 	/// Positive `drift = framePtsUs - clockPtsUs` means video is early; negative means late.
+	@NoGC
 	pub fun EvaluateVideoFrame(var self, framePtsUs: I64, wallUs: I64) -> SyncAction {
-		let refPts = self.clock.CurrentPtsUs(wallUs)
-		let drift = framePtsUs - refPts
-		let absDrift = if drift < 0 { -drift } else { drift }
-
 		if self.clock.paused {
 			return .DuplicateFrame
 		}
+		let refPts = self.clock.CurrentPtsUs(wallUs)
+		let drift = framePtsUs - refPts
+		let absDrift = if drift < 0 { -drift } else { drift }
 
 		// Severely late frame -> drop immediately to catch up.
 		if drift < -self.dropThresholdUs {

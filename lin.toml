@@ -1,6 +1,6 @@
 [package]
 name = "player"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin zero-dependency cross-platform media player engine with VideoCodec/AudioCodec DIP traits, audio master-clock A/V sync, YUV420->RGBA8888 conversion, 3-band EQ, and LRC lyric sync."

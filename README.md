@@ -12,7 +12,7 @@ Pure-Lin zero-dependency cross-platform media player core with the cross-layer *
 
 ```toml
 [dependencies]
-"lin-community/player" = "0.1.0"
+"lin-community/player" = ">=0.1.2"
 ```
 
 ## Features
@@ -39,14 +39,14 @@ Pure-Lin zero-dependency cross-platform media player core with the cross-layer *
 
 ## Benchmarks
 
-Measured with `lin bench --samples 5 --compare p3_base .` on `aarch64-macos` (`lin 0.22.0-dev`):
+Measured with official **Lin `0.22.0-rc.1`** (`lin bench --opt speed --samples 5 --time 200ms .`) on `aarch64-macos` (Apple Silicon, `0 unsafe`, `0 FFI`):
 
-| Benchmark | Baseline (`p3_base`) | Optimized | Delta | Throughput | B/op | allocs/op |
+| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchYuv420ToRgba720p` | `6.4 ms` | `6.3 ms` | `-1.1%` | **`559.6 MB/s`** | `0 B` | `0` |
-| `BenchAvSyncStep1000Frames` | `9.4 us` | `9.4 us` | `0.0%` | - | `0 B` | `0` |
-| `BenchAudioGainEq4096Samples` | `58.2 us` | `58.5 us` | `+0.6%` | **`266.9 MB/s`** | `0 B` | `0` |
-| `BenchParseLrc200Lines` | `75.6 us` | `31.7 us` | **`-58.1%`** | **`231.6 MB/s`** | `11.5 KB` (was `28.5 KB`) | **`4` (was `406`)** |
+| `BenchYuv420ToRgba720p` | `7.2 ms` | **`5.6 ms`** | **`1.29×`** | **`623.9 MB/s`** | `0 B` | `0` |
+| `BenchAvSyncStep1000Frames` | `14.3 us` | **`10.7 us`** | **`1.34×`** | - | `0 B` | `0` |
+| `BenchAudioGainEq4096Samples` | `93.8 us` | **`73.3 us`** | **`1.28×`** | **`213.1 MB/s`** | `0 B` | `0` |
+| `BenchParseLrc200Lines` | `44.5 us` | **`17.7 us`** | **`2.51×`** | **`413.7 MB/s`** | **`5.9 KB`** (was `11.5 KB`) | **`2`** (was `4`) |
 
 ## License
 

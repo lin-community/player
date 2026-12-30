@@ -210,8 +210,8 @@ pub fun Yuv420ToRgba8888Into(
 		return .Err(NewError(.InvalidDimensions, "player: YUV420p dimensions must be even"))
 	}
 	let lumaLen = width * height
-	let cw = width / 2
-	let ch = height / 2
+	let cw = width >> 1
+	let ch = height >> 1
 	let chromaLen = cw * ch
 	if yPlane.Len() < lumaLen || uPlane.Len() < chromaLen || vPlane.Len() < chromaLen {
 		return .Err(NewError(.BufferTooSmall, "player: truncated YUV420p plane"))
@@ -241,23 +241,35 @@ pub fun Yuv420ToRgba8888Into(
 	var y: I64 = 0
 	for y < height {
 		let yRow = y * width
-		let cRow = y / 2 * cw
+		let cRow = (y >> 1) * cw
+		var o = yRow << 2
 		var x: I64 = 0
-		for x < width {
-			let cIdx = cRow + x / 2
-			let yy = yPlane[yRow + x] as I64 - 16
+		var cx: I64 = 0
+		for cx < cw {
+			let cIdx = cRow + cx
 			let uu = uPlane[cIdx] as I64 - 128
 			let vv = vPlane[cIdx] as I64 - 128
-			let cTerm = 298 * (if yy < 0 { 0 } else { yy }) + 128
-			let r = (cTerm + rvCoef * vv) >> 8
-			let g = (cTerm - guCoef * uu - gvCoef * vv) >> 8
-			let b = (cTerm + buCoef * uu) >> 8
-			let o = (yRow + x) * 4
-			rgbaOut[o] = ClampByte(r)
-			rgbaOut[o + 1] = ClampByte(g)
-			rgbaOut[o + 2] = ClampByte(b)
+			let rD = rvCoef * vv
+			let gD = -(guCoef * uu + gvCoef * vv)
+			let bD = buCoef * uu
+
+			let yy0 = yPlane[yRow + x] as I64 - 16
+			let c0 = 298 * (if yy0 < 0 { 0 } else { yy0 }) + 128
+			rgbaOut[o] = ClampByte((c0 + rD) >> 8)
+			rgbaOut[o + 1] = ClampByte((c0 + gD) >> 8)
+			rgbaOut[o + 2] = ClampByte((c0 + bD) >> 8)
 			rgbaOut[o + 3] = 255u8
-			x += 1
+
+			let yy1 = yPlane[yRow + x + 1] as I64 - 16
+			let c1 = 298 * (if yy1 < 0 { 0 } else { yy1 }) + 128
+			rgbaOut[o + 4] = ClampByte((c1 + rD) >> 8)
+			rgbaOut[o + 5] = ClampByte((c1 + gD) >> 8)
+			rgbaOut[o + 6] = ClampByte((c1 + bD) >> 8)
+			rgbaOut[o + 7] = 255u8
+
+			cx += 1
+			x += 2
+			o += 8
 		}
 		y += 1
 	}
