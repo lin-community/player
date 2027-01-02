@@ -12,7 +12,7 @@
 
 ```toml
 [dependencies]
-"lin-community/player" = ">=0.1.2"
+"lin-community/player" = ">=0.1.4"
 ```
 
 ## 核心能力
@@ -36,14 +36,14 @@
 
 ## 基准测试
 
-实测环境：`aarch64-macos`（Apple Silicon）、官方 **Lin `0.22.0-rc.1`**、`lin bench --opt speed --samples 5 --time 200ms .`（`0 unsafe`、`0 FFI`）：
+实测环境：`aarch64-macos`（Apple Silicon）、官方 **Lin `0.22.0`**（`0.1.4`，`lin bench --opt speed --time 100ms --samples 3 .`，`0 unsafe`、`0 FFI`）：
 
-| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 提速 | 吞吐率 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchYuv420ToRgba720p` | `7.2 ms` | **`5.6 ms`** | **`1.29×`** | **`623.9 MB/s`** | `0 B` | `0` |
-| `BenchAvSyncStep1000Frames` | `14.3 us` | **`10.7 us`** | **`1.34×`** | - | `0 B` | `0` |
-| `BenchAudioGainEq4096Samples` | `93.8 us` | **`73.3 us`** | **`1.28×`** | **`213.1 MB/s`** | `0 B` | `0` |
-| `BenchParseLrc200Lines` | `44.5 us` | **`17.7 us`** | **`2.51×`** | **`413.7 MB/s`** | **`5.9 KB`**（原 `11.5 KB`） | **`2`**（原 `4`） |
+| 基准项 | `0.1.4` 中位数 | 吞吐率 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchYuv420ToRgba720p` | **`6.5 ms`** | **`539.0 MB/s`** | `0 B` | `0` |
+| `BenchAvSyncStep1000Frames` | **`11.6 us`** | - | `0 B` | `0` |
+| `BenchAudioGainEq4096Samples` | **`91.2 us`** | **`171.3 MB/s`** | `0 B` | `0` |
+| `BenchParseLrc200Lines` | **`20.3 us`** | **`360.8 MB/s`** | `5.9 KB` | `2` |
 
 ## 许可证
 

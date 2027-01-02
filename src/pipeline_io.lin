@@ -1,0 +1,378 @@
+//! Cross-layer DIP `StreamSource`, `Demuxer`, `AudioOutputSink`, and deterministic headless mocks.
+
+/// Elementary stream type carried by a `DemuxedPacket`.
+pub enum StreamKind {
+	Video
+	Audio
+	Subtitle
+}
+
+def StreamKind: Eq {
+	pub fun Eq(self, other: StreamKind) -> Bool {
+		match self {
+			.Video => match other {
+				.Video => true
+				_ => false
+			}
+			.Audio => match other {
+				.Audio => true
+				_ => false
+			}
+			.Subtitle => match other {
+				.Subtitle => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Demuxed elementary stream packet with codec identifier and presentation/decode timestamps.
+pub struct DemuxedPacket {
+	pub streamKind: StreamKind
+	pub codecName: String
+	pub packet: EncodedPacket
+}
+
+/// Validates packet byte budget and monotonic/sane timestamps (`ptsUs >= 0`, `dtsUs >= 0`, `dtsUs <= ptsUs`).
+pub fun ValidateDemuxedPacket(dp: DemuxedPacket) -> Unit ! MediaError {
+	try ValidatePacket(dp.packet)
+	if dp.packet.ptsUs < 0 || dp.packet.dtsUs < 0 || dp.packet.dtsUs > dp.packet.ptsUs {
+		return .Err(NewError(.InvalidTimestamp, "player: invalid packet PTS/DTS timestamps"))
+	}
+	if dp.codecName.Len() == 0 {
+		return .Err(NewError(.CodecNotFound, "player: demuxed packet missing codecName"))
+	}
+	.Ok(.())
+}
+
+// --- StreamSource & Demuxer DIP Traits ---
+
+/// Random-access or live byte stream source feeding a `Demuxer`.
+pub trait StreamSource {
+	fun LengthBytes(self) -> I64
+	fun ReadAt(var self, offset: I64, maxBytes: I64) -> List[U8] ! MediaError
+	fun IsSeekable(self) -> Bool
+}
+
+/// Container demuxer emitting elementary `DemuxedPacket` frames with optional seek support.
+pub trait Demuxer {
+	fun NextPacket(var self) -> ?DemuxedPacket ! MediaError
+	fun Seek(var self, targetPtsUs: I64) -> Bool ! MediaError
+	fun DurationUs(self) -> I64
+	fun HasEnded(self) -> Bool
+}
+
+/// Deterministic in-memory `StreamSource` for tests, WASM, and embedded buffers.
+pub struct MemoryStreamSource {
+	data: List[U8]
+}
+
+def MemoryStreamSource {
+	pub fun New(data: List[U8]) -> MemoryStreamSource {
+		MemoryStreamSource{ data: data }
+	}
+}
+
+def MemoryStreamSource: StreamSource {
+	pub fun LengthBytes(self) -> I64 {
+		self.data.Len()
+	}
+
+	pub fun ReadAt(var self, offset: I64, maxBytes: I64) -> List[U8] ! MediaError {
+		if offset < 0 || maxBytes < 0 {
+			return .Err(NewError(.SourceError, "player: negative stream offset or read length"))
+		}
+		if offset >= self.data.Len() || maxBytes == 0 {
+			return .Ok([])
+		}
+		let rem = self.data.Len() - offset
+		let take = if maxBytes < rem { maxBytes } else { rem }
+		let out = List[U8].WithCapacity(take)
+		out.AppendSlice(self.data.AsSlice()[offset..offset + take])
+		.Ok(out)
+	}
+
+	pub fun IsSeekable(self) -> Bool {
+		true
+	}
+}
+
+/// Deterministic in-memory `Demuxer` emitting packets in sequence with keyframe-aware seek.
+pub struct MemoryDemuxer {
+	packets: List[DemuxedPacket]
+	cursor: I64
+	durationUs: I64
+	ended: Bool
+}
+
+def MemoryDemuxer {
+	pub fun New(packets: List[DemuxedPacket], durationUs: I64) -> MemoryDemuxer {
+		MemoryDemuxer{
+			packets: packets
+			cursor: 0
+			durationUs: if durationUs < 0 { 0 } else { durationUs }
+			ended: false
+		}
+	}
+
+	pub fun Cursor(self) -> I64 {
+		self.cursor
+	}
+}
+
+def MemoryDemuxer: Demuxer {
+	pub fun NextPacket(var self) -> ?DemuxedPacket ! MediaError {
+		if self.cursor >= self.packets.Len() {
+			self.ended = true
+			return .Ok(.None)
+		}
+		let dp = self.packets[self.cursor]
+		try ValidateDemuxedPacket(dp)
+		self.cursor += 1
+		if self.cursor >= self.packets.Len() {
+			self.ended = true
+		}
+		.Ok(.Some(dp))
+	}
+
+	pub fun Seek(var self, targetPtsUs: I64) -> Bool ! MediaError {
+		if targetPtsUs < 0 {
+			return .Err(NewError(.InvalidTimestamp, "player: negative seek target PTS"))
+		}
+		// Prefer the latest video keyframe at or before targetPtsUs; otherwise rewind to first packet >= targetPtsUs.
+		var chosen: I64 = -1
+		var i: I64 = 0
+		for i < self.packets.Len() {
+			let dp = self.packets[i]
+			if dp.packet.ptsUs <= targetPtsUs && dp.streamKind == .Video && dp.packet.keyframe {
+				chosen = i
+			}
+			i += 1
+		}
+		if chosen < 0 {
+			chosen = 0
+			i = 0
+			for i < self.packets.Len() {
+				if self.packets[i].packet.ptsUs >= targetPtsUs {
+					chosen = i
+					break
+				}
+				chosen = self.packets.Len()
+				i += 1
+			}
+		}
+		self.cursor = chosen
+		self.ended = chosen >= self.packets.Len()
+		.Ok(true)
+	}
+
+	pub fun DurationUs(self) -> I64 {
+		self.durationUs
+	}
+
+	pub fun HasEnded(self) -> Bool {
+		self.ended
+	}
+}
+
+// --- AudioOutputSink DIP Trait & Headless Sink ---
+
+/// Cross-platform audio output device DIP trait tracking buffering, pause, drain, and underruns.
+pub trait AudioOutputSink {
+	fun SampleRate(self) -> I64
+	fun Channels(self) -> I64
+	fun BufferedFrames(self) -> I64
+	fun CapacityFrames(self) -> I64
+	fun UnderrunCount(self) -> I64
+	fun IsPaused(self) -> Bool
+	fun WriteChunk(var self, chunk: AudioChunk) -> I64 ! MediaError
+	fun Drain(var self, maxFrames: I64) -> I64
+	fun SetPaused(var self, paused: Bool)
+	fun Reset(var self)
+}
+
+/// Deterministic headless `AudioOutputSink` for CI, testing, and WASM environments.
+pub struct HeadlessAudioSink {
+	sampleRate: I64
+	channels: I64
+	capacityFrames: I64
+	bufferedSamples: List[F32]
+	underrunCount: I64
+	paused: Bool
+	pub totalFramesWritten: I64
+	pub totalFramesDrained: I64
+	pub lastPtsUs: I64
+}
+
+def HeadlessAudioSink {
+	pub fun New(sampleRate: I64, channels: I64, capacityFrames: I64) -> HeadlessAudioSink ! MediaError {
+		if sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE ||
+				channels < MIN_CHANNELS || channels > MAX_CHANNELS || capacityFrames <= 0 {
+			return .Err(NewError(.InvalidAudioFormat, "player: invalid audio sink configuration"))
+		}
+		.Ok(HeadlessAudioSink{
+			sampleRate: sampleRate
+			channels: channels
+			capacityFrames: capacityFrames
+			bufferedSamples: List[F32].WithCapacity(if capacityFrames < 4096 {
+				capacityFrames * channels
+			} else {
+				4096
+			})
+			underrunCount: 0
+			paused: false
+			totalFramesWritten: 0
+			totalFramesDrained: 0
+			lastPtsUs: -1
+		})
+	}
+}
+
+def HeadlessAudioSink: AudioOutputSink {
+	pub fun SampleRate(self) -> I64 {
+		self.sampleRate
+	}
+
+	pub fun Channels(self) -> I64 {
+		self.channels
+	}
+
+	pub fun BufferedFrames(self) -> I64 {
+		self.bufferedSamples.Len() / self.channels
+	}
+
+	pub fun CapacityFrames(self) -> I64 {
+		self.capacityFrames
+	}
+
+	pub fun UnderrunCount(self) -> I64 {
+		self.underrunCount
+	}
+
+	pub fun IsPaused(self) -> Bool {
+		self.paused
+	}
+
+	pub fun WriteChunk(var self, chunk: AudioChunk) -> I64 ! MediaError {
+		try ValidateAudioChunk(chunk)
+		if chunk.sampleRate != self.sampleRate || chunk.channels != self.channels {
+			return .Err(NewError(.InvalidAudioFormat, "player: audio chunk format mismatches sink"))
+		}
+		let incomingFrames = chunk.samples.Len() / self.channels
+		let curFrames = self.BufferedFrames()
+		if incomingFrames > self.capacityFrames - curFrames {
+			return .Err(NewError(.Backpressure, "player: audio sink buffer full"))
+		}
+		var i: I64 = 0
+		for i < chunk.samples.Len() {
+			self.bufferedSamples.Push(ClampUnitF32(chunk.samples[i]))
+			i += 1
+		}
+		self.totalFramesWritten += incomingFrames
+		self.lastPtsUs = chunk.ptsUs
+		.Ok(incomingFrames)
+	}
+
+	pub fun Drain(var self, maxFrames: I64) -> I64 {
+		if self.paused || maxFrames <= 0 {
+			return 0
+		}
+		let availFrames = self.BufferedFrames()
+		if availFrames < maxFrames {
+			self.underrunCount += 1
+		}
+		let takeFrames = if maxFrames < availFrames {
+			maxFrames
+		} else {
+			availFrames
+		}
+		if takeFrames == 0 {
+			return 0
+		}
+		let takeSamples = takeFrames * self.channels
+		let rem = self.bufferedSamples.Len() - takeSamples
+		var i: I64 = 0
+		for i < rem {
+			self.bufferedSamples[i] = self.bufferedSamples[i + takeSamples]
+			i += 1
+		}
+		var pop: I64 = 0
+		for pop < takeSamples {
+			_ = self.bufferedSamples.Pop()
+			pop += 1
+		}
+		self.totalFramesDrained += takeFrames
+		takeFrames
+	}
+
+	pub fun SetPaused(var self, paused: Bool) {
+		self.paused = paused
+	}
+
+	pub fun Reset(var self) {
+		self.bufferedSamples.Clear()
+		self.lastPtsUs = -1
+	}
+}
+
+// --- Deterministic MockAudioCodec ---
+
+/// Deterministic headless `AudioCodec` generating bounded clamped ramp samples per packet.
+pub struct MockAudioCodec {
+	pub sampleRate: I64
+	pub channels: I64
+	pub framesPerPacket: I64
+	pub decodedCount: I64
+	pub flushCount: I64
+}
+
+def MockAudioCodec {
+	pub fun New(sampleRate: I64, channels: I64, framesPerPacket: I64) -> MockAudioCodec ! MediaError {
+		if sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE ||
+				channels < MIN_CHANNELS || channels > MAX_CHANNELS || framesPerPacket <= 0 ||
+				framesPerPacket * channels > MAX_AUDIO_SAMPLES {
+			return .Err(NewError(.InvalidAudioFormat, "player: invalid MockAudioCodec config"))
+		}
+		.Ok(MockAudioCodec{
+			sampleRate: sampleRate
+			channels: channels
+			framesPerPacket: framesPerPacket
+			decodedCount: 0
+			flushCount: 0
+		})
+	}
+}
+
+def MockAudioCodec: AudioCodec {
+	pub fun Name(self) -> String {
+		"mock-audio-codec"
+	}
+
+	pub fun DecodeChunk(var self, pkt: EncodedPacket) -> ?AudioChunk ! MediaError {
+		try ValidatePacket(pkt)
+		let count = self.framesPerPacket * self.channels
+		let samples = List[F32].WithCapacity(count)
+		let base = if pkt.data.Len() > 0 {
+			pkt.data[0] as I64
+		} else {
+			0
+		}
+		var i: I64 = 0
+		for i < count {
+			let v = (((base + i) % 100) as F64 - 50.0) / 100.0
+			samples.Push(v as F32)
+			i += 1
+		}
+		self.decodedCount += 1
+		.Ok(.Some(AudioChunk{
+			sampleRate: self.sampleRate
+			channels: self.channels
+			ptsUs: pkt.ptsUs
+			samples: samples
+		}))
+	}
+
+	pub fun Flush(var self) {
+		self.flushCount += 1
+	}
+}
